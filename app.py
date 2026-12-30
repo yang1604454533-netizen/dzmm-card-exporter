@@ -142,7 +142,8 @@ class Api:
             return {"ok": False, "codes": [], "error": "无效的角色 id"}
         try:
             opening, need = core.opening_probe(int(m.group(1)))
-            return {"ok": True, "opening": opening, "codes": need[:4]}
+            reason = None if (opening or need) else "no-checkpoint-opening"
+            return {"ok": True, "opening": opening, "codes": need[:4], "reason": reason}
         except Exception as e:
             return {"ok": False, "opening": None, "codes": [], "error": "%s: %s" % (type(e).__name__, e)}
 

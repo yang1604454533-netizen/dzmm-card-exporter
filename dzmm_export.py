@@ -80,15 +80,37 @@ def js_unescape(lit):
         c = s[i]
         if c != "\\":
             out.append(c); i += 1; continue
+        if i + 1 >= len(s):
+            break
         n = s[i + 1]; i += 2
         if n == "n": out.append("\n")
         elif n == "r": out.append("\r")
         elif n == "t": out.append("\t")
         elif n == "b": out.append("\b")
         elif n == "f": out.append("\f")
-        elif n == "u": out.append(chr(int(s[i:i + 4], 16))); i += 4
-        else: out.append(n)
-    return "".join(out)
+        elif n == "u":
+            if i < len(s) and s[i] == "{":
+                end = s.find("}", i)
+                if end > 0:
+                    out.append(chr(int(s[i + 1:end], 16)))
+                    i = end + 1
+                    continue
+            try:
+                out.append(chr(int(s[i:i + 4], 16)))
+            except ValueError:
+                out.append("\\u"); i -= 4
+                continue
+            i += 4
+        else:
+            out.append(n)
+    res = "".join(out)
+    # 把 \ud83c\udf5e 这类 UTF-16 代理对合并成单个字符，避免后面写 PNG 时 .encode('utf-8') 崩溃
+    try:
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in res):
+            res = res.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+    except Exception:
+        pass
+    return res
 
 
 def brace_slice(text, start):
@@ -140,6 +162,11 @@ def fetch_card(card_id):
         "description": desc or notes or "",
         "creator_notes": notes or desc or "",
         "first_mes": field(block, "firstMes") or "",
+        # 站点当前对非作者不公开以下字段（接口返回里没有或为空），保留读取逻辑以防后续开放
+        "personality": field(block, "personality") or "",
+        "scenario": field(block, "scenario") or "",
+        "mes_example": field(block, "mesExample") or field(block, "mes_example") or "",
+        "system_prompt": field(block, "systemPrompt") or field(block, "system_prompt") or "",
         "creator": field(block, "creatorFullName") or "",
         "tags": tags_of(block),
         "creator_id": field(block, "userId"),
@@ -178,12 +205,13 @@ def add_text_chunk(png, keyword, text):
 
 def build_v2(d):
     data = {
-        "name": d["name"], "description": d["description"], "personality": "",
-        "scenario": "", "first_mes": d["first_mes"], "mes_example": "",
-        "creator_notes": d["creator_notes"], "system_prompt": "",
+        "name": d["name"], "description": d["description"], "personality": d.get("personality") or "",
+        "scenario": d.get("scenario") or "", "first_mes": d.get("first_mes") or "",
+        "mes_example": d.get("mes_example") or "",
+        "creator_notes": d.get("creator_notes") or "", "system_prompt": d.get("system_prompt") or "",
         "post_history_instructions": d.get("post_history") or "",
-        "alternate_greetings": [],
-        "character_book": None, "tags": d["tags"], "creator": d["creator"],
+        "alternate_greetings": d.get("alternate_greetings") or [],
+        "character_book": d.get("character_book") or None, "tags": d["tags"], "creator": d["creator"],
         "character_version": "1.0",
         "extensions": {"dzmm": {"id": d["id"], "url": d["page"]}},
     }
@@ -235,29 +263,150 @@ def _html_to_text(inner):
     return _h.unescape(inner).strip()
 
 
+def _match_close(text, start, op="{", cl="}"):
+    """从 text[start]（必须是开括号）开始找匹配的闭括号下标，忽略字符串字面量里的括号。"""
+    depth, inq, i, n = 0, False, start, len(text)
+    while i < n:
+        c = text[i]
+        if inq:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                inq = False
+        else:
+            if c == '"':
+                inq = True
+            elif c == op:
+                depth += 1
+            elif c == cl:
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _slice_html_div(text, div_start):
+    """从 <div ...> 的起始位置截取到配对的 </div> 为止（支持内部嵌套 div）。"""
+    depth = 0
+    for m in re.finditer(r"<(/?)div\b[^>]*>", text[div_start:], re.I):
+        tag = m.group(0)
+        if tag.startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return text[div_start:div_start + m.end()]
+        elif not tag.endswith("/>"):
+            depth += 1
+    return text[div_start:]
+
+
 def first_character_message(html):
-    """从分享页 HTML 里取第一条「角色」消息（用户消息带 flex-row-reverse）。"""
-    parts = re.split(r'(?=<div class="flex items-start gap-2 sm:gap-2\.5)', html)
-    for p in parts:
-        if "rounded-2xl" not in p:
+    """HTML 后备解析：只在第一条气泡是角色消息（非用户 flex-row-reverse）时返回其文本。
+    兼容新版页面 <div data-share-from-end="0" class="...">（属性排在 class 前面）的写法。
+    若第一条气泡是用户发言，说明分享不含开场白，直接返回 None。
+    """
+    rows = list(re.finditer(
+        r'<div\b[^>]*class="[^"]*\bflex items-start\s+gap-2(?:\s+sm:gap-2\.5)?[^"]*"[^>]*>',
+        html,
+    ))
+    for i, m in enumerate(rows):
+        open_tag = m.group(0)
+        is_user = "flex-row-reverse" in open_tag
+        end = rows[i + 1].start() if i + 1 < len(rows) else min(len(html), m.end() + 200000)
+        seg = html[m.start():end]
+        b = re.search(r'<div\b[^>]*class="[^"]*\brounded-2xl\b[^"]*"[^>]*>', seg)
+        if not b:
             continue
-        m = re.match(r'<div class="flex items-start gap-2 sm:gap-2\.5([^"]*)"', p)
-        if m and "flex-row-reverse" in m.group(1):
-            continue                      # 这是用户发的
-        b = re.search(r'<div class="rounded-2xl[^"]*">(.*?)</div></div></div>', p, re.S)
-        txt = _html_to_text(b.group(1) if b else p)
-        if txt:
-            return txt
+        bubble_html = _slice_html_div(seg, b.start())
+        txt = _html_to_text(bubble_html)
+        if is_user:
+            return None                 # 第一条是用户的话 -> 这段分享里没有开场白
+        return txt or None
     return None
 
 
 def has_earlier_marker(html):
-    return bool(re.search(r"还有\s*\d+\s*条更早的消息", html))
+    # 先去掉 <script>：i18n 字典里常驻「还有 {{count}} 条更早的消息」文案，不能当成已渲染的提示
+    clean = re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.S)
+    return bool(re.search(r"还有\s*\d+\s*条更早的消息", clean))
 
 
-def opening_probe(card_id, max_checks=10):
+def extract_share_checkpoint(html):
+    """从新版分享页的 turbo-stream loader 数据里解析 checkpoint 对象，取 messages / has_more_messages。"""
+    m = re.search(r'(?:["\']?checkpoint["\']?\s*:\s*)(?:\$R\[\d+\]\s*=\s*)?\{', html)
+    if not m:
+        return None
+    bstart = html.index("{", m.end() - 1)
+    bend = _match_close(html, bstart)
+    if bend < 0:
+        return None
+    blk = html[bstart:bend + 1]
+
+    hm = re.search(r"\bhas_more_messages\s*:\s*(!0|!1|true|false|null|void 0)", blk)
+    has_more = None
+    if hm:
+        has_more = hm.group(1) in ("!0", "true")
+    tm = re.search(r"\btotal_messages\s*:\s*(\d+)", blk)
+    total = int(tm.group(1)) if tm else None
+
+    msgs = []
+    mp = re.search(r"\bmessages\s*:\s*(?:\$R\[\d+\]\s*=\s*)?\[", blk)
+    if mp:
+        astart = mp.end() - 1
+        aend = _match_close(blk, astart, "[", "]")
+        if aend > astart:
+            arr = blk[astart + 1:aend]
+            i = 0
+            while i < len(arr):
+                if arr[i] == "{":
+                    j = _match_close(arr, i)
+                    if j < 0:
+                        break
+                    ob = arr[i:j + 1]
+                    role = field(ob, "role")
+                    content = field(ob, "content")
+                    if role is not None or content is not None:
+                        msgs.append({"role": role or "", "content": content or ""})
+                    i = j + 1
+                else:
+                    i += 1
+    return {"has_more_messages": has_more, "total_messages": total, "messages": msgs}
+
+
+def parse_share_opening(html):
+    """从分享页提取真正的开场白。返回 (开场白或 None, 是否需要登录展开, 附加信息 dict)。
+
+    安全规则（两条都满足才认作开场白）：
+      1. 分享内容已完整给出（has_more_messages 为 False），不能只是对话末尾的预览；
+      2. 第 1 条消息必须是角色发言（role == "assistant"）。如果第 1 条是用户发言，
+         说明这段分享从用户消息开始、不含角色开场白，绝不拿后面的 AI 回复冒充。
+    """
+    info = {}
+    cp = extract_share_checkpoint(html)
+    if cp is not None and cp.get("has_more_messages") is not None:
+        info["total_messages"] = cp.get("total_messages")
+        if cp["has_more_messages"]:
+            return None, True, info
+        msgs = cp.get("messages") or []
+        if msgs and msgs[0].get("role") == "assistant":
+            txt = (msgs[0].get("content") or "").strip()
+            if txt:
+                return txt, False, info
+        return None, False, info
+
+    # 后备：拿不到结构化 loader 数据时退回 HTML 解析
+    if has_earlier_marker(html):
+        return None, True, info
+    txt = first_character_message(html)
+    if txt and txt.strip():
+        return txt.strip(), False, info
+    return None, False, info
+
+
+def opening_probe(card_id, max_checks=8):
     """一次搞定：返回 (抓到的开场白或 None, [必须登录才能展开的 shareCode...])
-    免登录的短分享在 Python 侧直接解析掉；剩下的交给前端 iframe + 登录态去展开。
+    免登录的完整短分享在 Python 侧直接解析掉；长分享（还有更早消息）交给前端带登录态展开。
     """
     d = fetch_card(card_id)
     need = []
@@ -265,7 +414,7 @@ def opening_probe(card_id, max_checks=10):
         cps = get_checkpoints(card_id, d.get("creator_id"))
     except Exception:
         return None, need
-    for c in cps[:max_checks]:
+    for idx, c in enumerate(cps[:max_checks]):
         code = c.get("shareCode")
         if not code:
             continue
@@ -273,27 +422,25 @@ def opening_probe(card_id, max_checks=10):
             h = http_get("%s/share/%s" % (SITE, code), referer=d["page"]).decode("utf-8", "replace")
         except Exception:
             continue
-        if has_earlier_marker(h):
-            need.append(code)             # 只渲染了最后几条，得登录展开
-            continue
-        txt = first_character_message(h)
-        if txt and len(txt) > 40:
+        txt, need_login, _ = parse_share_opening(h)
+        if need_login:
+            need.append(code)             # 只渲染了最后几条，得登录后展开全文
+        elif txt:
             return txt, need
+        if idx + 1 < len(cps[:max_checks]):
+            time.sleep(0.6)               # 温和限速，避免触发站点反爬
     return None, need
 
 
 def opening_from_card(d, max_checks=8, verbose=False):
-    """不用登录的最好-effort 抓法：找一个「本来就没有更早消息」的分享，
-    这种分享页会把整段对话都渲染出来，第 1 条角色消息就是开场白。
-    需要展开（>5 条消息）的分享必须登录，这里跳过。
-    """
+    """不用登录的最好-effort 抓法：找一个「has_more_messages 为 False 且首条是角色发言」的分享。"""
     try:
         cps = get_checkpoints(d["id"], d.get("creator_id"))
     except Exception as e:
         if verbose:
             print("     取对话分享失败: %s" % e)
         return None, None
-    for c in cps[:max_checks]:
+    for idx, c in enumerate(cps[:max_checks]):
         code = c.get("shareCode")
         if not code:
             continue
@@ -301,11 +448,11 @@ def opening_from_card(d, max_checks=8, verbose=False):
             h = http_get("%s/share/%s" % (SITE, code), referer=d["page"]).decode("utf-8", "replace")
         except Exception:
             continue
-        if has_earlier_marker(h):
-            continue                      # 只渲染了最后几条，第 1 条不是开场白
-        txt = first_character_message(h)
-        if txt and len(txt) > 40:
+        txt, need_login, _ = parse_share_opening(h)
+        if txt and not need_login:
             return txt, c
+        if idx + 1 < len(cps[:max_checks]):
+            time.sleep(0.6)
     return None, None
 
 
@@ -373,7 +520,7 @@ def main():
     ap.add_argument("--long-reply", action="store_true",
                     help="把「长回复要求」写进卡的后历史指令(Post-History Instructions)，导入酒馆后回复会变长")
     ap.add_argument("--auto-opening", action="store_true",
-                    help="自动从该卡的对话分享里抓开场白（不用登录，但只对短分享有效）")
+                    help="自动从该卡的对话分享里抓开场白（不用登录，仅对完整公开且首条为角色发言的分享有效）")
     ap.add_argument("--no-skip", action="store_true", help="覆盖已存在的文件")
     a = ap.parse_args()
 

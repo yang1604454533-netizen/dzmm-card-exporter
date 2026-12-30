@@ -230,23 +230,73 @@
     return null;
   }
 
+  function openingReasonText(reason) {
+    var map = {
+      'need-login': '需要先在窗口里登录普通 DZMM 账号才能查看分享全文',
+      'limit-reached': '今天查看分享全文的次数已达上限，请明天再试',
+      'no-opening-in-share': '该分享从用户发言开始，不含角色开场白',
+      'no-checkpoint-opening': '这张卡的公开对话分享里没有可确认的开场白',
+      'no-checkpoints': '这张卡没有公开对话分享'
+    };
+    return map[reason] || reason || '未知原因';
+  }
+
+  // 从完整消息列表里挑开场白：必须是第 1 条且为角色发言，不能把后面的回复或用户发言当开场白
+  function pickOpeningFromMessages(messages) {
+    var first = Array.isArray(messages) ? messages[0] : null;
+    if (first && first.role === 'assistant' && typeof first.content === 'string' && first.content.trim()) {
+      return first.content.trim();
+    }
+    return null;
+  }
+
+  // 已登录时直接同源调 tRPC 接口拿完整对话（比 iframe 模拟点击快且稳）
+  function fetchFullShare(shareCode, timeoutMs) {
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 10000) : null;
+    return fetch('/api/trpc/checkpoint.getFullContent', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify({ json: { shareCode: shareCode } }),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (timer) clearTimeout(timer);
+      var d = j && j.result && j.result.data && j.result.data.json;
+      if (!d || typeof d !== 'object') return { state: 'retry-iframe' };
+      if (!d.success) {
+        if (d.errorType === 'accountTypeNotAllowed') return { state: 'error', reason: 'need-login' };
+        if (d.errorType === 'limitReached') return { state: 'error', reason: 'limit-reached' };
+        return { state: 'retry-iframe' };
+      }
+      var txt = pickOpeningFromMessages(d.messages);
+      if (txt) return { state: 'ok', text: txt };
+      return { state: 'error', reason: 'no-opening-in-share' };
+    }, function () {
+      if (timer) clearTimeout(timer);
+      return { state: 'retry-iframe' };
+    });
+  }
+
   function iframeFirstMessage(doc) {
     var cont = doc.querySelector('main div.space-y-5');
-    if (!cont) return null;
+    if (!cont) return { ready: false };
     var rows = cont.children;
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i];
       if (!row.querySelector) continue;
       var bubble = row.querySelector('div.rounded-2xl');
       if (!bubble) continue;
-      if ((row.className || '').indexOf('flex-row-reverse') >= 0) continue;   // 用户消息
+      if ((row.className || '').indexOf('flex-row-reverse') >= 0) {
+        return { ready: true, text: '' };    // 第一条气泡就是用户发言 -> 不含开场白
+      }
       var txt = (bubble.innerText || bubble.textContent || '').trim();
-      if (txt) return txt;
+      if (txt) return { ready: true, text: txt };
     }
-    return null;
+    return { ready: false };
   }
 
-  function grabFromShare(shareCode, timeoutMs) {
+  function grabFromShareIframe(shareCode, timeoutMs) {
     return new Promise(function (resolve) {
       var ifr = document.createElement('iframe');
       ifr.style.cssText = 'position:fixed;left:-10000px;top:0;width:1200px;height:900px;border:0;';
@@ -276,13 +326,25 @@
           setTimeout(poll, 600);
           return;
         }
-        var txt = iframeFirstMessage(doc);
-        if (txt && txt.length > 20) { finish({ ok: true, text: txt }); return; }
+        var st = iframeFirstMessage(doc);
+        if (st.ready) {
+          if (st.text) { finish({ ok: true, text: st.text }); return; }
+          finish({ ok: false, reason: 'no-opening-in-share' }); return;
+        }
         setTimeout(poll, 400);
       }
       ifr.onload = poll;
       ifr.src = '/share/' + shareCode;
       document.body.appendChild(ifr);
+    });
+  }
+
+  function grabFromShare(shareCode, timeoutMs) {
+    var ms = timeoutMs || 8000;
+    return fetchFullShare(shareCode, Math.min(ms, 10000)).then(function (r) {
+      if (r.state === 'ok') return { ok: true, text: r.text };
+      if (r.state === 'error') return { ok: false, reason: r.reason };
+      return grabFromShareIframe(shareCode, ms);
     });
   }
 
@@ -294,13 +356,15 @@
         return { ok: true, text: r.opening, free: true };
       }
       var codes = (r && r.codes) || [];
-      if (!codes.length) return { ok: false, reason: '这张卡没有可用的对话分享' };
+      if (!codes.length) return { ok: false, reason: (r && r.reason) || 'no-checkpoints' };
       var i = 0, last = { ok: false, reason: 'timeout' };
       function next() {
         if (i >= codes.length || i >= 4) return last;
-        return grabFromShare(codes[i++], 6500).then(function (res) {
+        return grabFromShare(codes[i++], 8000).then(function (res) {
           if (res.ok) { openingCache[cardId] = res.text; return res; }
           last = res;
+          // 未登录 / 账号类型受限 / 今日次数用完：换下一个分享也没用，直接停止省得白等
+          if (res.reason === 'need-login' || res.reason === 'limit-reached') return last;
           return next();
         });
       }
@@ -345,8 +409,8 @@
         toast('抓到 ' + r.text.length + ' 字，已填进开场白框', 'ok');
         log('开场白已填入输入框（' + r.text.length + ' 字）', 'ok');
       } else {
-        toast('没抓到：' + r.reason, 'err');
-        log('抓开场白失败：' + r.reason, 'err');
+        toast('没抓到：' + openingReasonText(r.reason), 'err', 4200);
+        log('抓开场白失败：' + openingReasonText(r.reason), 'err');
       }
     });
   }
@@ -371,8 +435,10 @@
       b.textContent = '正在抓开场白…';
       openerP = grabOpening(id).then(function (g) {
         if (g.ok) { log('自动抓到开场白 ' + g.text.length + ' 字', 'ok'); return g.text; }
-        log('没抓到开场白：' + g.reason, 'err');
-        if (g.reason === 'need-login') toast('长对话分享需要登录后才能展开，先用空开场白导出', 'err', 4200);
+        log('没抓到开场白：' + openingReasonText(g.reason), 'err');
+        if (g.reason === 'need-login' || g.reason === 'limit-reached') {
+          toast(openingReasonText(g.reason) + '，本次先用空开场白导出', 'err', 4200);
+        }
         return '';
       });
     } else openerP = Promise.resolve('');
