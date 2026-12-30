@@ -599,15 +599,28 @@ def has_earlier_marker(html):
 
 
 def extract_share_checkpoint(html):
-    """从新版分享页的 turbo-stream loader 数据里解析 checkpoint 对象，取 messages / has_more_messages。"""
-    m = re.search(r'(?:["\']?checkpoint["\']?\s*:\s*)(?:\$R\[\d+\]\s*=\s*)?\{', html)
-    if not m:
+    """从新版分享页的 turbo-stream loader 数据里解析 checkpoint 对象，取 messages / has_more_messages。
+    跳过 i18n 字典里的同名 "checkpoint": {"badge": ...} 文案键，并兼容 $R[n] 反引用。
+    """
+    for m in re.finditer(r'(?<=[,{])\s*checkpoint\s*:\s*(\$R\[\d+\]\s*=\s*)?(\$R\[\d+\]|\{)', html):
+        if m.group(2).startswith("$"):
+            ref_id = re.search(r"\d+", m.group(2)).group(0)
+            dm = re.search(r'\$R\[' + ref_id + r'\]\s*=\s*\{', html)
+            if not dm:
+                continue
+            bstart = dm.end() - 1
+        else:
+            bstart = m.end(2) - 1
+        bend = _match_close(html, bstart)
+        if bend < 0:
+            continue
+        cand = html[bstart:bend + 1]
+        # 必须是真实对话分享数据（含 messages 且带 has_more_messages 或 share_code），排除 i18n 文案
+        if re.search(r'\bmessages\s*:', cand) and re.search(r'\b(has_more_messages|share_code)\s*:', cand):
+            blk = cand
+            break
+    else:
         return None
-    bstart = html.index("{", m.end() - 1)
-    bend = _match_close(html, bstart)
-    if bend < 0:
-        return None
-    blk = html[bstart:bend + 1]
 
     hm = re.search(r"\bhas_more_messages\s*:\s*(!0|!1|true|false|null|void 0)", blk)
     has_more = None
