@@ -738,14 +738,185 @@ def ids_from_creator(who):
     return ids
 
 
+# ---------------------------------------------------------------- 完整卡设定提取
+EXTRA_FIELD_LABELS = (
+    ("personality", "性格"),
+    ("scenario", "场景"),
+    ("mes_example", "对话示例"),
+    ("system_prompt", "系统指令"),
+    ("character_book", "世界书"),
+    ("first_mes", "开场白"),
+)
+
+
+def _clean_str(v, max_len=200000):
+    if not isinstance(v, str):
+        return ""
+    v = v.strip()
+    return v[:max_len] if v else ""
+
+
+def _clean_keys(v):
+    if isinstance(v, str):
+        return [k.strip() for k in re.split(r"[,，、]", v) if k.strip()]
+    if isinstance(v, list):
+        return [str(k).strip() for k in v if isinstance(k, str) and k.strip()]
+    return []
+
+
+def _clean_lore_entries(entries):
+    if isinstance(entries, dict):
+        entries = list(entries.values())
+    if not isinstance(entries, list):
+        return []
+    out = []
+    for idx, e in enumerate(entries[:2000]):
+        if not isinstance(e, dict):
+            continue
+        content = _clean_str(e.get("content"))
+        if not content:
+            continue
+        order = e.get("insertion_order", e.get("insertionOrder", idx + 1))
+        if not isinstance(order, int) or isinstance(order, bool):
+            order = idx + 1
+        comment = _clean_str(e.get("comment") or e.get("name"), 500)
+        clean = {
+            "keys": _clean_keys(e.get("keys")),
+            "secondary_keys": _clean_keys(e.get("secondary_keys")),
+            "content": content,
+            "comment": comment,
+            "constant": bool(e.get("constant", False)),
+            "selective": bool(e.get("selective", True)),
+            "insertion_order": order,
+            "enabled": bool(e.get("enabled", True)),
+            "extensions": e.get("extensions") if isinstance(e.get("extensions"), dict) else {},
+        }
+        if isinstance(e.get("id"), int) and not isinstance(e.get("id"), bool):
+            clean["id"] = e["id"]
+        # 酒馆 v2 的 position 是字符串枚举；DZMM 的数字 position 放 extensions 里
+        if isinstance(e.get("position"), str):
+            clean["position"] = e["position"]
+        out.append(clean)
+    return out
+
+
+def _clean_character_book(cb, fallback_name=""):
+    if isinstance(cb, dict):
+        entries = _clean_lore_entries(cb.get("entries"))
+        name = _clean_str(cb.get("name"), 200) or fallback_name
+    elif isinstance(cb, list):
+        entries = _clean_lore_entries(cb)
+        name = fallback_name
+    else:
+        return None
+    if not entries:
+        return None
+    return {"name": name, "entries": entries}
+
+
+def _unwrap_raw_card(obj, depth=0):
+    """把 tRPC 响应 / 接口包装对象 / JSON 字符串 还原成角色卡原始 JSON dict。"""
+    if depth > 5 or obj is None:
+        return None
+    if isinstance(obj, str):
+        s = obj.strip()
+        if not (s.startswith("{") or s.startswith("[")):
+            return None
+        try:
+            return _unwrap_raw_card(json.loads(s), depth + 1)
+        except Exception:
+            return None
+    if isinstance(obj, dict):
+        if isinstance(obj.get("result"), dict):
+            sub = obj.get("result", {}).get("data", {})
+            sub = sub.get("json") if isinstance(sub, dict) else None
+            return _unwrap_raw_card(sub, depth + 1)
+        for k in ("rawdata", "rawData", "raw_data"):
+            if obj.get(k):
+                return _unwrap_raw_card(obj[k], depth + 1)
+        return obj
+    return None
+
+
+def extract_card_extra_fields(raw_candidates):
+    """从若干原始卡数据候选中尽力提取完整设定字段，返回 (extra_dict, 已提取到的重要字段中文名列表)。
+    接受：单个候选或候选列表（按优先级排列，靠前的非空字段优先）。
+    兼容 chara_card_v2 / chara_card_v3 / DZMM rawData（data 下蛇形键）与部分驼峰键。
+    """
+    if raw_candidates is None:
+        return {}, []
+    if isinstance(raw_candidates, (dict, str)):
+        cands = [raw_candidates]
+    elif isinstance(raw_candidates, list):
+        cands = raw_candidates
+    else:
+        return {}, []
+
+    extra = {}
+    for cand in cands[:5]:
+        raw = _unwrap_raw_card(cand)
+        if not isinstance(raw, dict) or not raw:
+            continue
+        d = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        if not isinstance(d, dict):
+            continue
+
+        def put(k, val):
+            if not extra.get(k) and val:
+                extra[k] = val
+
+        put("description", _clean_str(d.get("description")))
+        put("personality", _clean_str(d.get("personality")))
+        put("scenario", _clean_str(d.get("scenario")))
+        put("system_prompt", _clean_str(d.get("system_prompt")) or _clean_str(d.get("systemPrompt")))
+        put("mes_example", _clean_str(d.get("mes_example")) or _clean_str(d.get("mesExample")))
+        put("first_mes", _clean_str(d.get("first_mes")) or _clean_str(d.get("firstMes")) or _clean_str(d.get("opening")))
+        put("creator_notes", _clean_str(d.get("creator_notes")) or _clean_str(d.get("creatorNotes")))
+
+        cb = _clean_character_book(d.get("character_book"), _clean_str(d.get("name"), 200))
+        if not cb and isinstance(d.get("lorebooks"), list):
+            # 兼容 lorebooks 数组包装格式：合并成一个酒馆 character_book
+            merged_entries = []
+            for lb in d["lorebooks"][:20]:
+                if isinstance(lb, dict) and isinstance(lb.get("entries"), (list, dict)):
+                    ents = lb["entries"]
+                    if isinstance(ents, dict):
+                        ents = list(ents.values())
+                    merged_entries.extend(ents)
+            cb = _clean_character_book(merged_entries, _clean_str(d.get("name"), 200))
+        if cb:
+            put("character_book", cb)
+
+        ag = d.get("alternate_greetings")
+        if isinstance(ag, list):
+            clean_ag = [_clean_str(x, 100000) for x in ag[:20]]
+            clean_ag = [x for x in clean_ag if x]
+            if clean_ag:
+                put("alternate_greetings", clean_ag)
+
+    labels = [cn for key, cn in EXTRA_FIELD_LABELS if extra.get(key)]
+    return extra, labels
+
+
 # ---------------------------------------------------------------- 主流程
 def export_one(cid, outdir, opener, write_json, skip_existing=True, json_only=False,
-               auto_opening=False, long_reply=False):
+               auto_opening=False, long_reply=False, extra_fields=None):
     d = fetch_card(cid)
+    extra = extra_fields if isinstance(extra_fields, dict) else {}
+    for k in ("personality", "scenario", "mes_example", "system_prompt", "character_book", "alternate_greetings"):
+        if extra.get(k):
+            d[k] = extra[k]
+    if extra.get("description"):
+        d["description"] = extra["description"]
+    if extra.get("creator_notes"):
+        d["creator_notes"] = extra["creator_notes"]
     if long_reply:
         d["post_history"] = LONG_REPLY_PHI
     if opener:
         d["first_mes"] = opener
+    elif extra.get("first_mes"):
+        d["first_mes"] = extra["first_mes"]
+        d["_opening_source"] = "raw_card"
     elif auto_opening:
         grabbed, cp = opening_from_card(d)
         if grabbed:

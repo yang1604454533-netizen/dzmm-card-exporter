@@ -47,7 +47,7 @@ DEFAULT_OUT = os.path.join(os.path.expanduser("~"), "Downloads", "DZMM角色卡"
 
 def load_config():
     cfg = {"outdir": DEFAULT_OUT, "click_mode": True, "overwrite": False, "opener": "",
-           "write_json": False, "long_reply": True, "proxy": ""}
+           "write_json": False, "long_reply": True, "proxy": "", "full_fields": True}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg.update(json.load(f))
@@ -98,12 +98,18 @@ class Api:
             "opener": self.cfg.get("opener", ""),
             "long_reply": bool(self.cfg.get("long_reply", True)),
             "proxy": self.cfg.get("proxy", ""),
+            "full_fields": bool(self.cfg.get("full_fields", True)),
         }
 
     def set_click_mode(self, on):
         self.cfg["click_mode"] = bool(on)
         save_config(self.cfg)
         return {"ok": True}
+
+    def set_full_fields(self, on):
+        self.cfg["full_fields"] = bool(on)
+        save_config(self.cfg)
+        return {"ok": True, "full_fields": self.cfg["full_fields"]}
 
     # ---------------- 网络与代理 ----------------
     def set_proxy(self, proxy):
@@ -172,7 +178,7 @@ class Api:
         return {"ok": True, "text": core.LONG_REPLY_PHI}
 
     # ---------------- 导出 ----------------
-    def export_card(self, card_id, opener="", overwrite=False, json_only=False, long_reply=True):
+    def export_card(self, card_id, opener="", overwrite=False, json_only=False, long_reply=True, raw_candidates=None):
         m = re.search(r"(\d{3,})", str(card_id))
         if not m:
             return {"ok": False, "error": "无效的角色 id：%s" % card_id}
@@ -184,6 +190,10 @@ class Api:
             self.busy.add(cid)
         try:
             opener = (opener or "").replace("\r\n", "\n").strip() or None
+            try:
+                extra_fields, extra_labels = core.extract_card_extra_fields(raw_candidates)
+            except Exception:
+                extra_fields, extra_labels = {}, []
             outdir = self.cfg["outdir"]
             os.makedirs(outdir, exist_ok=True)
             path, d, st = core.export_one(
@@ -192,6 +202,7 @@ class Api:
                 skip_existing=not overwrite,
                 json_only=bool(json_only),
                 long_reply=bool(long_reply),
+                extra_fields=extra_fields,
             )
             self.cfg["long_reply"] = bool(long_reply)
             # 记住这次用的开场白，下次打开面板还是它
@@ -201,7 +212,8 @@ class Api:
             save_config(self.cfg)
             return {"ok": True, "skipped": st == "skip", "name": d["name"],
                     "file": os.path.basename(path), "path": path,
-                    "tags": d["tags"], "creator": d["creator"]}
+                    "tags": d["tags"], "creator": d["creator"],
+                    "extra_filled": extra_labels}
         except Exception as e:
             traceback.print_exc()
             msg = str(e) if isinstance(e, RuntimeError) and str(e) else "%s: %s" % (type(e).__name__, e)

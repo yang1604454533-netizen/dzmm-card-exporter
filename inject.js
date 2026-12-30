@@ -9,13 +9,14 @@
 
   var S = {
     ready: false, outdir: '', clickMode: true, overwrite: false, autoOpening: true, longReply: true,
-    opener: '', proxy: '', busy: 0, collapsed: false, logs: [], lastId: null
+    fullFields: true, opener: '', proxy: '', busy: 0, collapsed: false, logs: [], lastId: null
   };
   var ui = {};
   var kit = W.__dzmmKit = { installed: true, refresh: function () { try { buildUI(); } catch (e) {} } };
   // 给 app.py --selftest / --grabshare 用的钩子
   kit.grabOpening = function (id) { return grabOpening(id); };
   kit.grabFromShare = function (code, ms) { return grabFromShare(code, ms || 6500); };
+  kit.fetchRawCandidates = function (id) { return fetchRawCandidates(id); };
 
   /* ---------------------------------------------------------------- 找角色 id */
   function idFromHref(h) {
@@ -116,6 +117,8 @@
       '    <label class="chk"><input type="checkbox" id="dzmmkit-ow">覆盖已存在</label></div>',
       '  <div class="row"><label class="chk"><input type="checkbox" id="dzmmkit-autoop" checked>自动抓开场白</label>',
       '    <button class="btn" id="dzmmkit-grab">抓当前页开场白</button></div>',
+      '  <div class="row" style="margin-bottom:6px"><label class="chk" title="导出前尝试读取完整卡设定（性格/场景/系统指令/世界书/开场白）。创作者本人的卡登录后可拿全；他人私有卡若站方不开放会自动回退，不影响正常导出"><input type="checkbox" id="dzmmkit-fullf" checked>尝试抓完整设定</label>',
+      '    <span style="font-size:11px;color:#8a93a8">性格/场景/指令/世界书</span></div>',
       '  <div class="row"><label class="chk" title="写进卡的后历史指令，导入酒馆后回复会变长"><input type="checkbox" id="dzmmkit-long" checked>写长回复要求</label>',
       '    <button class="btn" id="dzmmkit-copyphi">复制要求文本</button></div>',
       '  <div style="color:#98a0b5;font-size:12px;margin-bottom:4px">开场白（可选，站点不提供）</div>',
@@ -153,6 +156,10 @@
     document.getElementById('dzmmkit-autoop').addEventListener('change', function () { S.autoOpening = this.checked; });
     document.getElementById('dzmmkit-grab').addEventListener('click', function () { grabCurrentOpening(); });
     document.getElementById('dzmmkit-long').addEventListener('change', function () { S.longReply = this.checked; });
+    document.getElementById('dzmmkit-fullf').addEventListener('change', function () {
+      S.fullFields = this.checked;
+      api('set_full_fields', [this.checked]);
+    });
     document.getElementById('dzmmkit-copyphi').addEventListener('click', function () { copyPhi(); });
     document.getElementById('dzmmkit-opener').addEventListener('change', function () { S.opener = this.value; });
     document.getElementById('dzmmkit-proxy').addEventListener('change', function () {
@@ -183,6 +190,7 @@
     var o = document.getElementById('dzmmkit-ow'); if (o) o.checked = !!S.overwrite;
     var ao = document.getElementById('dzmmkit-autoop'); if (ao) ao.checked = !!S.autoOpening;
     var lr = document.getElementById('dzmmkit-long'); if (lr) lr.checked = !!S.longReply;
+    var ff = document.getElementById('dzmmkit-fullf'); if (ff) ff.checked = !!S.fullFields;
     var op = document.getElementById('dzmmkit-opener'); if (op && op.value !== S.opener) op.value = S.opener || '';
     var px = document.getElementById('dzmmkit-proxy'); if (px && document.activeElement !== px && px.value !== (S.proxy || '')) px.value = S.proxy || '';
   }
@@ -223,6 +231,75 @@
         var d = document.createElement('div'); d.className = x.k; d.textContent = x.m; box.appendChild(d);
       });
     }
+  }
+
+  /* ---------------------------------------------------------------- 尝试抓完整卡设定（只读请求）
+   * 利用 WebView2 当前会话 Cookie 调只读接口，绝不创建聊天或改动账号数据：
+   * 1. card.getById 的 rawdata（若站方对当前登录态放开）
+   * 2. studio.getCharacterCard 的 rawData（创作者本人登录时可拿全；非作者 401/403 时静默跳过）
+   * 任何失败都返回空数组，不影响后续正常导出。
+   */
+  var rawCandCache = {};
+
+  function trpcGetJson(proc, payload, timeoutMs) {
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 12000) : null;
+    var url = '/api/trpc/' + proc + '?input=' + encodeURIComponent(JSON.stringify({ json: payload }));
+    return fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { 'Accept': 'application/json' },
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      if (timer) clearTimeout(timer);
+      if (!r || !r.ok) return null;
+      return r.json();
+    }).then(function (j) {
+      return (j && j.result && j.result.data) ? j.result.data.json : null;
+    }, function () {
+      if (timer) clearTimeout(timer);
+      return null;
+    });
+  }
+
+  function hasRawCardData(v) {
+    if (!v) return false;
+    if (typeof v === 'string') return v.trim().length > 2 && v.indexOf('{') >= 0;
+    return typeof v === 'object' && Object.keys(v).length > 0;
+  }
+
+  function fetchRawCandidates(cardId) {
+    if (!S.fullFields) return Promise.resolve([]);
+    var key = String(cardId);
+    if (rawCandCache[key]) return Promise.resolve(rawCandCache[key]);
+    var numId = Number(cardId) || cardId;
+    return trpcGetJson('card.getById', { cardId: numId }).then(function (r) {
+      var out = [];
+      if (r && hasRawCardData(r.rawdata)) out.push(r.rawdata);
+      if (out.length) return out;
+      return trpcGetJson('studio.getCharacterCard', { id: numId }).then(function (s) {
+        if (s && hasRawCardData(s.rawData)) out.push(s.rawData);
+        else if (s && hasRawCardData(s.raw_data)) out.push(s.raw_data);
+        else if (s && hasRawCardData(s.data) && (s.data.personality || s.data.system_prompt || s.data.character_book)) out.push(s);
+        return out;
+      });
+    }).then(function (out) {
+      rawCandCache[key] = out || [];
+      return rawCandCache[key];
+    }, function () { return []; });
+  }
+
+  function peekRawFirstMes(cands) {
+    if (!Array.isArray(cands)) return '';
+    for (var i = 0; i < cands.length; i++) {
+      var o = cands[i];
+      if (typeof o === 'string') { try { o = JSON.parse(o); } catch (e) { continue; } }
+      if (!o || typeof o !== 'object') continue;
+      var d = (o.data && typeof o.data === 'object') ? o.data : o;
+      var fm = d.first_mes || d.firstMes || d.opening;
+      if (typeof fm === 'string' && fm.trim()) return fm.trim();
+    }
+    return '';
   }
 
   /* ---------------------------------------------------------------- 与 Python 通信 */
@@ -469,28 +546,35 @@
     var b = toast('正在导出角色 ' + id + ' …', 'busy');
     setExportBtnBusy(true);
 
-    // 开场白：输入框里有就用手输的；没有且开了自动抓，就去对话分享里挖
-    var openerP;
-    if (S.opener) openerP = Promise.resolve(S.opener);
-    else if (S.autoOpening) {
-      b.textContent = '正在抓开场白…';
-      openerP = grabOpening(id).then(function (g) {
-        if (g.ok) { log('自动抓到开场白 ' + g.text.length + ' 字', 'ok'); return g.text; }
-        log('没抓到开场白：' + openingReasonText(g.reason), 'err');
-        if (g.reason === 'need-login' || g.reason === 'limit-reached') {
-          toast(openingReasonText(g.reason) + '，本次先用空开场白导出', 'err', 4200);
-        }
-        return '';
-      });
-    } else openerP = Promise.resolve('');
+    // 先尝试读完整卡设定，再去挖开场白；手动填写的开场白优先级最高
+    fetchRawCandidates(id).then(function (cands) {
+      var rawFm = peekRawFirstMes(cands);
+      var openerP;
+      if (S.opener) openerP = Promise.resolve(S.opener);
+      else if (rawFm) openerP = Promise.resolve(rawFm);
+      else if (S.autoOpening) {
+        b.textContent = '正在抓开场白…';
+        openerP = grabOpening(id).then(function (g) {
+          if (g.ok) { log('自动抓到开场白 ' + g.text.length + ' 字', 'ok'); return g.text; }
+          log('没抓到开场白：' + openingReasonText(g.reason), 'err');
+          if (g.reason === 'need-login' || g.reason === 'limit-reached') {
+            toast(openingReasonText(g.reason) + '，本次先用空开场白导出', 'err', 4200);
+          }
+          return '';
+        });
+      } else openerP = Promise.resolve('');
 
-    openerP.then(function (txt) {
-      b.textContent = '正在导出角色 ' + id + ' …';
-      return api('export_card', [String(id), txt || '', !!S.overwrite, !!jsonOnly, !!S.longReply]);
+      return openerP.then(function (txt) {
+        b.textContent = '正在导出角色 ' + id + ' …';
+        return api('export_card', [String(id), txt || '', !!S.overwrite, !!jsonOnly, !!S.longReply, cands]);
+      });
     }).then(function (r) {
       if (r && r.ok) {
         toast((r.skipped ? '已存在，跳过：' : '已保存：') + r.name, 'ok');
         log((r.skipped ? '跳过 ' : '保存 ') + r.name + (r.file ? '  →  ' + r.file : ''), 'ok');
+        if (r.extra_filled && r.extra_filled.length) {
+          log('完整设定已写入：' + r.extra_filled.join('、'), 'ok');
+        }
       } else {
         var e = (r && r.error) || '未知错误';
         var firstLine = String(e).split('\n')[0];
@@ -585,6 +669,7 @@
       S.overwrite = !!s.overwrite; S.opener = s.opener || '';
       S.proxy = s.proxy || '';
       S.longReply = s.long_reply !== false;
+      S.fullFields = s.full_fields !== false;
       S.ready = true; syncPanel();
       log('就绪。保存目录：' + S.outdir, 'ok');
       toast('导出器已就绪：鼠标悬停卡图点「导出角色卡」，或直接点图片', 'ok', 4200);
