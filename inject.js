@@ -234,23 +234,15 @@
   }
 
   /* ---------------------------------------------------------------- 尝试抓完整卡设定（只读请求）
-   * 利用 WebView2 当前会话 Cookie 调只读接口，绝不创建聊天或改动账号数据：
-   * 1. card.getById 的 rawdata（若站方对当前登录态放开）
-   * 2. 仅当当前登录用户就是这张卡的作者本人时，才调 studio.getCharacterCard 拿自己的完整卡；
-   *    他人私有卡不发注定 401 的工作台请求（已实测非作者登录后 rawdata 也不对非作者返回）。
-   * 任何失败都返回空数组，不影响后续正常导出。
+   * 利用 WebView2 当前会话 Cookie 调只读接口，绝不创建聊天或改动账号数据。
+   * 数据来源（按优先级；未登录/401/失败自动跳过，不影响正常导出）：
+   * 1. card.getById 的 rawdata —— 匿名可用，但非作者卡实测为空
+   * 2. card.getForChat —— 聊天页取卡接口，登录后对他人公开卡也返回完整卡面数据
+   *    （性格/场景/系统指令/世界书/开场白）
+   * 3. card.getQuickChatPreview —— 快速预览接口，补充来源
+   * 4. studio.getCharacterCard —— 创作者工作台完整卡（他人卡可能 401，试一下无妨）
    */
   var rawCandCache = {};
-  var myIdPromise = null;
-
-  function getMyUserId() {
-    if (!myIdPromise) {
-      myIdPromise = trpcGetJson('user.getMe', null).then(function (u) {
-        return (u && u.isLoggedIn && u.id) ? String(u.id) : '';
-      }, function () { return ''; });
-    }
-    return myIdPromise;
-  }
 
   function trpcGetJson(proc, payload, timeoutMs) {
     var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -279,30 +271,105 @@
     return typeof v === 'object' && Object.keys(v).length > 0;
   }
 
+  var CARD_FIELD_KEYS = ['description', 'personality', 'scenario', 'system_prompt', 'systemPrompt',
+    'character_book', 'lorebooks', 'first_mes', 'firstMes', 'opening', 'chat_history',
+    'creator_notes', 'creatorNotes', 'mes_example', 'mesExample'];
+
+  function cardBody(j) {
+    return (j && typeof j === 'object' && j.data && typeof j.data === 'object') ? j.data : j;
+  }
+
+  // 判断一个 tRPC 返回对象是否像角色卡（含任一设定字段），避免把 401/空壳响应塞进候选
+  function looksLikeCard(j) {
+    var d = cardBody(j);
+    if (!d || typeof d !== 'object') return false;
+    for (var i = 0; i < CARD_FIELD_KEYS.length; i++) {
+      var v = d[CARD_FIELD_KEYS[i]];
+      if (typeof v === 'string') { if (v.trim()) return true; }
+      else if (v && typeof v === 'object' && Object.keys(v).length) return true;
+    }
+    return false;
+  }
+
+  function pickRawData(j, keys) {
+    if (!j || typeof j !== 'object') return null;
+    for (var i = 0; i < keys.length; i++) {
+      if (hasRawCardData(j[keys[i]])) return j[keys[i]];
+    }
+    return null;
+  }
+
   function fetchRawCandidates(cardId) {
     if (!S.fullFields) return Promise.resolve([]);
     var key = String(cardId);
     if (rawCandCache[key]) return Promise.resolve(rawCandCache[key]);
     var numId = Number(cardId) || cardId;
-    return trpcGetJson('card.getById', { cardId: numId }).then(function (r) {
-      var out = [];
-      if (r && hasRawCardData(r.rawdata)) out.push(r.rawdata);
-      if (out.length) return out;
-      var ownerId = r && r.userId ? String(r.userId) : '';
-      if (!ownerId) return out;
-      return getMyUserId().then(function (myId) {
-        if (!myId || myId !== ownerId) return out;
-        return trpcGetJson('studio.getCharacterCard', { id: numId }).then(function (s) {
-          if (s && hasRawCardData(s.rawData)) out.push(s.rawData);
-          else if (s && hasRawCardData(s.raw_data)) out.push(s.raw_data);
-          else if (s && hasRawCardData(s.data) && (s.data.personality || s.data.system_prompt || s.data.character_book)) out.push(s);
-          return out;
+    var out = [];
+    function push(v) {
+      if (v && typeof v === 'object' && Object.keys(v).length && out.indexOf(v) < 0) out.push(v);
+    }
+    // 串行尝试各来源；某一步失败/为空就静默进入下一步
+    function step(fn) {
+      var p;
+      try { p = Promise.resolve(fn()); } catch (e) { p = Promise.resolve(null); }
+      return p.then(null, function () { return null; });
+    }
+    return step(function () {
+      return trpcGetJson('card.getById', { cardId: numId }).then(function (r) {
+        var rd = pickRawData(r, ['rawdata', 'rawData', 'raw_data']);
+        if (rd) push(rd);
+      });
+    }).then(function () {
+      return step(function () {
+        return trpcGetJson('card.getForChat', { cardId: numId }, 15000).then(function (r) {
+          if (looksLikeCard(r)) push(r);
+          var rd = pickRawData(r, ['rawdata', 'rawData', 'raw_data', 'card', 'character', 'characterCard']);
+          if (rd && looksLikeCard(rd)) push(rd);
         });
       });
-    }).then(function (out) {
-      rawCandCache[key] = out || [];
-      return rawCandCache[key];
-    }, function () { return []; });
+    }).then(function () {
+      return step(function () {
+        return trpcGetJson('card.getQuickChatPreview', { cardId: numId }, 15000).then(function (r) {
+          if (looksLikeCard(r)) push(r);
+        });
+      });
+    }).then(function () {
+      return step(function () {
+        return trpcGetJson('studio.getCharacterCard', { id: numId }, 15000).then(function (s) {
+          var rd = pickRawData(s, ['rawData', 'raw_data', 'rawdata']);
+          if (rd) push(rd);
+          else if (looksLikeCard(s)) push(s);
+        });
+      });
+    }).then(function () {
+      rawCandCache[key] = out;
+      return out;
+    });
+  }
+
+  // v3 卡的开场对话存在 chat_history 里：取第一条角色消息当开场白
+  function firstFromChatHistory(ch) {
+    if (!ch || typeof ch !== 'object') return '';
+    if (!Array.isArray(ch)) {
+      var vals = [];
+      for (var k in ch) { if (ch.hasOwnProperty(k) && ch[k] && typeof ch[k] === 'object') vals.push(ch[k]); }
+      ch = vals.length === 1 ? vals[0] : (vals.length ? vals : null);
+    }
+    if (!Array.isArray(ch)) return '';
+    for (var i = 0; i < Math.min(ch.length, 3); i++) {
+      var item = ch[i];
+      if (!item || typeof item !== 'object') continue;
+      var msgs = Array.isArray(item.messages) ? item.messages : [item];
+      for (var j = 0; j < Math.min(msgs.length, 4); j++) {
+        var m = msgs[j];
+        if (!m || typeof m !== 'object') continue;
+        var role = String(m.role || m.ch_name || m.name || '').toLowerCase();
+        if (role === 'user' || role === 'persona' || role === 'human') continue;
+        var c = m.content || m.mes || m.text || m.message;
+        if (typeof c === 'string' && c.trim()) return c.trim();
+      }
+    }
+    return '';
   }
 
   function peekRawFirstMes(cands) {
@@ -314,6 +381,8 @@
       var d = (o.data && typeof o.data === 'object') ? o.data : o;
       var fm = d.first_mes || d.firstMes || d.opening;
       if (typeof fm === 'string' && fm.trim()) return fm.trim();
+      var ch = firstFromChatHistory(d.chat_history);
+      if (ch) return ch;
     }
     return '';
   }
@@ -591,6 +660,8 @@
         log((r.skipped ? '跳过 ' : '保存 ') + r.name + (r.file ? '  →  ' + r.file : ''), 'ok');
         if (r.extra_filled && r.extra_filled.length) {
           log('完整设定已写入：' + r.extra_filled.join('、'), 'ok');
+        } else if (r.debug_file) {
+          log('接口返回的数据里没解析出完整设定，已存到 ' + r.debug_file + ' 供排查（可发给开发者）', 'err');
         }
       } else {
         var e = (r && r.error) || '未知错误';

@@ -202,6 +202,18 @@ class Api:
                 extra_fields, extra_labels = {}, []
             outdir = self.cfg["outdir"]
             os.makedirs(outdir, exist_ok=True)
+            # 接口有返回但一个完整设定字段都没解析出来时，把原始候选存盘，便于排查站方接口改动
+            debug_file = None
+            if raw_candidates and not any(extra_fields.get(k) for k in
+                                          ("personality", "scenario", "system_prompt", "character_book")):
+                try:
+                    dbg_dir = os.path.join(outdir, "_raw_debug")
+                    os.makedirs(dbg_dir, exist_ok=True)
+                    debug_file = os.path.join(dbg_dir, "%d.json" % cid)
+                    with open(debug_file, "w", encoding="utf-8") as f:
+                        json.dump(raw_candidates, f, ensure_ascii=False, indent=1)
+                except Exception:
+                    debug_file = None
             path, d, st = core.export_one(
                 cid, outdir, opener,
                 write_json=self.cfg.get("write_json", False),
@@ -218,7 +230,7 @@ class Api:
             return {"ok": True, "skipped": st == "skip", "name": d["name"],
                     "file": os.path.basename(path), "path": path,
                     "tags": d["tags"], "creator": d["creator"],
-                    "extra_filled": extra_labels}
+                    "extra_filled": extra_labels, "debug_file": debug_file}
         except Exception as e:
             traceback.print_exc()
             msg = str(e) if isinstance(e, RuntimeError) and str(e) else "%s: %s" % (type(e).__name__, e)

@@ -30,6 +30,16 @@ dzmm_export.py  ——  把 dzmm.ai 的角色导出成 SillyTavern(酒馆) 能�
 
 ⚠️ 站点 firstMes 字段全站为空字符串，所以开场白导不出来。用 --first-mes / --first-mes-file
    可以给这一批卡统一塞一段开场白；不塞的话，角色设定是完整的，开场白留空。
+
+登录后导出完整设定（性格 / 场景 / 系统指令 / 世界书 / 开场白）:
+    匿名访问时站方只给公开介绍；登录用户的 Cookie 可以调 card.getForChat 等接口
+    拿到任意公开卡的完整卡面数据。把浏览器里 dzmm.ai 的 Cookie 传给脚本即可：
+
+    python dzmm_export.py 3674281 --cookie "session=...; ..." --json-only
+    python dzmm_export.py --tab newest --cookie-file cookie.txt --out D:\cards
+
+    （Cookie 获取：浏览器打开 dzmm.ai 并登录 -> F12 -> Network -> 刷新 ->
+      点任意 /api/ 请求 -> Request Headers 里把 Cookie 整行复制出来。）
 """
 import argparse, base64, concurrent.futures, http.client, io, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
@@ -48,11 +58,18 @@ TABS = ["green_featured", "newest", "following", "for_you", "games", "newbie_rec
 # 代理设置："" = 自动（系统代理优先，失败自动回退 curl / 直连）；"direct" = 强制直连；其余为代理地址
 _DEFAULT_PROXY = ""
 _CURL_EXE = None
+# 站点登录 Cookie（--cookie / --cookie-file 设置后，可调用需登录的接口拿他人卡完整设定）
+_COOKIE = ""
 
 
 def set_default_proxy(proxy):
     global _DEFAULT_PROXY
     _DEFAULT_PROXY = _normalize_proxy(proxy)
+
+
+def set_cookie(cookie):
+    global _COOKIE
+    _COOKIE = str(cookie or "").strip()
 
 
 def _normalize_proxy(p):
@@ -227,14 +244,17 @@ def _build_routes(proxy_arg):
     return routes
 
 
-def http_get(url, referer=SITE + "/", timeout=40, retries=4, label=None, proxy=None):
+def http_get(url, referer=SITE + "/", timeout=40, retries=4, label=None, proxy=None, extra_headers=None):
     """带多路自动回退的下载：系统代理 urllib -> curl(Schannel TLS) -> 直连 urllib -> 直连 curl。
     解决 WinError 10054 连接重置、代理中途开关不生效、Python TLS 指纹被拦等问题。
+    extra_headers：额外请求头（如登录后的 Cookie），会合并进默认头。
     """
     label = label or (urllib.parse.urlparse(url).netloc or "目标站点")
     proxy_arg = _DEFAULT_PROXY if proxy is None else proxy
     routes = _build_routes(proxy_arg)
     headers = _default_headers(url, referer)
+    if extra_headers:
+        headers.update(extra_headers)
     attempts = max(1, retries // 2) if len(routes) > 1 else max(1, retries)
     notes = []
 
@@ -333,10 +353,23 @@ def diagnose_network():
     return {"ok": ok_any, "results": results, "advice": advice}
 
 
-def trpc(proc, payload):
+def trpc(proc, payload, cookie=None):
     body = {"json": payload, "meta": {"values": {"categoryName": ["undefined"]}, "v": 1}}
     url = "%s/api/trpc/%s?input=%s" % (SITE, proc, urllib.parse.quote(json.dumps(body, ensure_ascii=False)))
-    return json.loads(http_get(url, label="榜单接口 %s" % proc).decode("utf-8"))
+    extra = {"Cookie": cookie} if cookie else None
+    return json.loads(http_get(url, label="接口 %s" % proc, extra_headers=extra).decode("utf-8"))
+
+
+def trpc_json(proc, payload, cookie=None):
+    """调 tRPC 接口并直接取 result.data.json；接口不存在/未登录(401)/出错都返回 None。"""
+    try:
+        r = trpc(proc, payload, cookie=cookie)
+    except Exception:
+        return None
+    try:
+        return r["result"]["data"]["json"]
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- RSC 解析
@@ -751,6 +784,74 @@ def ids_from_creator(who):
     return ids
 
 
+# ---------------------------------------------------------------- 完整卡设定（多接口取原始数据）
+# 站点把「性格/场景/系统指令/世界书」等完整卡面数据藏在需登录的接口后面：
+#   card.getById            匿名可用，但非作者卡的 rawdata 为空对象（实测确认）
+#   card.getForChat         登录后对任意公开卡返回完整卡数据（聊天页用它取角色卡）
+#   card.getQuickChatPreview 登录后的快速预览接口，作为补充来源
+#   studio.getCharacterCard 创作者工作台完整卡（他人卡可能 401，试一下无妨）
+# 这里逐个尝试并把返回的原始 JSON 收集成候选列表，交给 extract_card_extra_fields 解析。
+RAW_CARD_SOURCES = (
+    ("card.getById", "cardId", ("rawdata", "rawData", "raw_data")),
+    ("card.getForChat", "cardId", ()),
+    ("card.getQuickChatPreview", "cardId", ()),
+    ("studio.getCharacterCard", "id", ("rawData", "raw_data", "rawdata")),
+)
+
+
+def _has_card_content(j):
+    """判断 tRPC 返回对象是否像一张角色卡（含任一设定字段）。"""
+    if not isinstance(j, dict):
+        return False
+    d = j.get("data") if isinstance(j.get("data"), dict) else j
+    if not isinstance(d, dict):
+        return False
+    for k in ("description", "personality", "scenario", "system_prompt", "systemPrompt",
+              "character_book", "lorebooks", "first_mes", "firstMes", "opening",
+              "chat_history", "creator_notes", "creatorNotes", "mes_example", "mesExample"):
+        v = d.get(k)
+        if isinstance(v, str) and v.strip():
+            return True
+        if isinstance(v, (list, dict)) and v:
+            return True
+    return False
+
+
+def fetch_raw_candidates(cid, cookie=None, delay=0.4, verbose=False):
+    """按优先级逐个调只读接口，收集完整卡原始数据候选（可能为空列表）。
+    未提供 cookie 时只调匿名可用的 card.getById；401/404/网络错误自动跳过，不抛异常。
+    """
+    cookie = (cookie if cookie is not None else _COOKIE) or None
+    out = []
+
+    def push(v):
+        if v and isinstance(v, (dict, list)) and v and v not in out:
+            out.append(v)
+
+    for proc, id_key, raw_keys in RAW_CARD_SOURCES:
+        if cookie is None and proc != "card.getById":
+            continue                      # 未登录时这些接口注定 401，不发多余请求
+        try:
+            j = trpc_json(proc, {id_key: cid}, cookie=cookie)
+        except Exception as e:
+            if verbose:
+                print("     %s 失败: %s" % (proc, e))
+            j = None
+        if j is None or j == {} or j == []:
+            continue
+        if raw_keys:
+            for k in raw_keys:
+                if isinstance(j.get(k), (dict, list)) and j.get(k):
+                    push(j[k])
+                    break
+        elif _has_card_content(j):
+            push(j)
+        if verbose and out:
+            print("     %s 返回了数据（候选 %d 个）" % (proc, len(out)))
+        time.sleep(delay)
+    return out
+
+
 # ---------------------------------------------------------------- 完整卡设定提取
 EXTRA_FIELD_LABELS = (
     ("personality", "性格"),
@@ -844,11 +945,38 @@ def _unwrap_raw_card(obj, depth=0):
             sub = obj.get("result", {}).get("data", {})
             sub = sub.get("json") if isinstance(sub, dict) else None
             return _unwrap_raw_card(sub, depth + 1)
-        for k in ("rawdata", "rawData", "raw_data"):
+        for k in ("rawdata", "rawData", "raw_data", "card", "character", "characterCard", "cardData"):
             if obj.get(k):
                 return _unwrap_raw_card(obj[k], depth + 1)
         return obj
     return None
+
+
+def _first_mes_from_chat_history(ch):
+    """v3 卡的开场白存在 chat_history（开场对话）里：取第一条角色消息当开场白。
+    只在 first_mes 为空时作为回退，拿不准就返回空，不硬塞。
+    """
+    if isinstance(ch, dict):
+        ch = ch.get("messages") if isinstance(ch.get("messages"), list) else None
+        if ch is None:
+            ch = [v for v in ch.values() if isinstance(v, (dict, list))]
+    if not isinstance(ch, list):
+        return ""
+    for item in ch[:3]:
+        if not isinstance(item, dict):
+            continue
+        msgs = item.get("messages") if isinstance(item.get("messages"), list) else [item]
+        for m in msgs[:4]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or m.get("ch_name") or m.get("name") or "").strip().lower()
+            if role in ("user", "persona", "user_name", "human"):
+                continue                      # 用户发言不是开场白
+            content = _clean_str(m.get("content") or m.get("mes") or m.get("text")
+                                 or m.get("message"), 100000)
+            if content:
+                return content
+    return ""
 
 
 def extract_card_extra_fields(raw_candidates):
@@ -884,6 +1012,9 @@ def extract_card_extra_fields(raw_candidates):
         put("system_prompt", _clean_str(d.get("system_prompt")) or _clean_str(d.get("systemPrompt")))
         put("mes_example", _clean_str(d.get("mes_example")) or _clean_str(d.get("mesExample")))
         put("first_mes", _clean_str(d.get("first_mes")) or _clean_str(d.get("firstMes")) or _clean_str(d.get("opening")))
+        if not extra.get("first_mes"):
+            # v3 卡的开场对话存在 chat_history 里，取第一条角色消息作开场白回退
+            put("first_mes", _first_mes_from_chat_history(d.get("chat_history")))
         put("creator_notes", _clean_str(d.get("creator_notes")) or _clean_str(d.get("creatorNotes")))
 
         cb = _clean_character_book(d.get("character_book"), _clean_str(d.get("name"), 200))
@@ -972,11 +1103,26 @@ def main():
     ap.add_argument("--auto-opening", action="store_true",
                     help="自动从该卡的对话分享里抓开场白（不用登录，仅对完整公开且首条为角色发言的分享有效）")
     ap.add_argument("--no-skip", action="store_true", help="覆盖已存在的文件")
+    ap.add_argument("--cookie", default=None,
+                    help="站点登录 Cookie（浏览器 F12 -> Network -> 任意 dzmm.ai 请求 -> 请求头里整段复制 Cookie）。"
+                         "登录后可以导出他人卡的完整设定（性格/场景/系统指令/世界书/开场白）")
+    ap.add_argument("--cookie-file", default=None,
+                    help="从文件读取 Cookie（整个文件内容就是一行 Cookie 字符串）")
     ap.add_argument("--proxy", default=None,
                     help="指定代理地址（如 http://127.0.0.1:7890 或直接写 127.0.0.1:7890），填 direct 强制直连；默认自动尝试系统代理与直连")
     a = ap.parse_args()
     if a.proxy is not None:
         set_default_proxy(a.proxy)
+
+    cookie = (a.cookie or "").strip()
+    if a.cookie_file:
+        try:
+            cookie = open(a.cookie_file, encoding="utf-8").read().strip()
+        except Exception as e:
+            print("读取 cookie 文件失败: %s" % e)
+            return 2
+    if cookie:
+        set_cookie(cookie)
 
     opener = a.first_mes
     if a.first_mes_file:
@@ -1011,17 +1157,28 @@ def main():
     print("共 %d 张，输出到 %s\n" % (len(ids), os.path.abspath(a.out)))
     ok = fail = skip = 0
     for n, cid in enumerate(ids, 1):
+        extra, labels = None, []
+        if cookie:
+            # 登录后走完整接口，拿他人卡的性格/场景/系统指令/世界书等
+            try:
+                cands = fetch_raw_candidates(cid, cookie=cookie)
+                extra, labels = extract_card_extra_fields(cands)
+            except Exception:
+                extra, labels = None, []
         try:
             path, d, st = export_one(cid, a.out, opener, a.json, not a.no_skip, a.json_only,
-                                     auto_opening=a.auto_opening, long_reply=a.long_reply)
+                                     auto_opening=a.auto_opening, long_reply=a.long_reply,
+                                     extra_fields=extra)
             if st == "skip": skip += 1; flag = "SKIP"
             else: ok += 1; flag = "OK  "
             print("[%s] %3d/%d  %-38s -> %s" % (flag, n, len(ids), d["name"][:38], os.path.basename(path)))
-            src = "手动" if opener else ("自动抓到" if d.get("_opening_grabbed") else "")
+            src = "手动" if opener else ("自动抓到" if d.get("_opening_grabbed") else ("原始卡数据" if d.get("_opening_source") == "raw_card" else ""))
             print("          标签: %s | 作者: %s | 开场白: %s" % (
                 ",".join(d["tags"]) or "无", d["creator"] or "无",
                 ("已写入(%s, %d字)" % (src, len(d["first_mes"]))) if d["first_mes"]
                 else "空(需自行补写)"))
+            if labels:
+                print("          完整设定: %s" % "、".join(labels))
         except Exception as e:
             fail += 1
             print("[FAIL] %3d/%d  %s : %s" % (n, len(ids), cid, e))
