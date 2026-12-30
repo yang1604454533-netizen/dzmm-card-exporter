@@ -236,10 +236,21 @@
   /* ---------------------------------------------------------------- 尝试抓完整卡设定（只读请求）
    * 利用 WebView2 当前会话 Cookie 调只读接口，绝不创建聊天或改动账号数据：
    * 1. card.getById 的 rawdata（若站方对当前登录态放开）
-   * 2. studio.getCharacterCard 的 rawData（创作者本人登录时可拿全；非作者 401/403 时静默跳过）
+   * 2. 仅当当前登录用户就是这张卡的作者本人时，才调 studio.getCharacterCard 拿自己的完整卡；
+   *    他人私有卡不发注定 401 的工作台请求（已实测非作者登录后 rawdata 也不对非作者返回）。
    * 任何失败都返回空数组，不影响后续正常导出。
    */
   var rawCandCache = {};
+  var myIdPromise = null;
+
+  function getMyUserId() {
+    if (!myIdPromise) {
+      myIdPromise = trpcGetJson('user.getMe', null).then(function (u) {
+        return (u && u.isLoggedIn && u.id) ? String(u.id) : '';
+      }, function () { return ''; });
+    }
+    return myIdPromise;
+  }
 
   function trpcGetJson(proc, payload, timeoutMs) {
     var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -277,11 +288,16 @@
       var out = [];
       if (r && hasRawCardData(r.rawdata)) out.push(r.rawdata);
       if (out.length) return out;
-      return trpcGetJson('studio.getCharacterCard', { id: numId }).then(function (s) {
-        if (s && hasRawCardData(s.rawData)) out.push(s.rawData);
-        else if (s && hasRawCardData(s.raw_data)) out.push(s.raw_data);
-        else if (s && hasRawCardData(s.data) && (s.data.personality || s.data.system_prompt || s.data.character_book)) out.push(s);
-        return out;
+      var ownerId = r && r.userId ? String(r.userId) : '';
+      if (!ownerId) return out;
+      return getMyUserId().then(function (myId) {
+        if (!myId || myId !== ownerId) return out;
+        return trpcGetJson('studio.getCharacterCard', { id: numId }).then(function (s) {
+          if (s && hasRawCardData(s.rawData)) out.push(s.rawData);
+          else if (s && hasRawCardData(s.raw_data)) out.push(s.raw_data);
+          else if (s && hasRawCardData(s.data) && (s.data.personality || s.data.system_prompt || s.data.character_book)) out.push(s);
+          return out;
+        });
       });
     }).then(function (out) {
       rawCandCache[key] = out || [];
