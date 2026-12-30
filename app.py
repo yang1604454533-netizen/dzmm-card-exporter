@@ -47,7 +47,7 @@ DEFAULT_OUT = os.path.join(os.path.expanduser("~"), "Downloads", "DZMM角色卡"
 
 def load_config():
     cfg = {"outdir": DEFAULT_OUT, "click_mode": True, "overwrite": False, "opener": "",
-           "write_json": False, "long_reply": True}
+           "write_json": False, "long_reply": True, "proxy": ""}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg.update(json.load(f))
@@ -83,6 +83,7 @@ def pick_window_size():
 class Api:
     def __init__(self):
         self.cfg = load_config()
+        core.set_default_proxy(self.cfg.get("proxy", ""))
         self._window = None      # 名字必须以下划线开头：pywebview 会反射 js_api，碰到 Window 对象会无限递归
         self.lock = threading.Lock()
         self.busy = set()
@@ -96,12 +97,30 @@ class Api:
             "overwrite": bool(self.cfg["overwrite"]),
             "opener": self.cfg.get("opener", ""),
             "long_reply": bool(self.cfg.get("long_reply", True)),
+            "proxy": self.cfg.get("proxy", ""),
         }
 
     def set_click_mode(self, on):
         self.cfg["click_mode"] = bool(on)
         save_config(self.cfg)
         return {"ok": True}
+
+    # ---------------- 网络与代理 ----------------
+    def set_proxy(self, proxy):
+        p = str(proxy or "").strip()
+        if any(ch in p for ch in ("\r", "\n", "\t", " ")):
+            return {"ok": False, "error": "代理设置里不能有空格或换行，正确示例：127.0.0.1:7890"}
+        p = core._normalize_proxy(p)
+        self.cfg["proxy"] = p
+        save_config(self.cfg)
+        core.set_default_proxy(p)
+        return {"ok": True, "proxy": p}
+
+    def test_network(self):
+        try:
+            return core.diagnose_network()
+        except Exception as e:
+            return {"ok": False, "results": [], "advice": "测试网络时出错：%s" % e}
 
     # ---------------- 目录 ----------------
     def choose_dir(self):
@@ -145,7 +164,8 @@ class Api:
             reason = None if (opening or need) else "no-checkpoint-opening"
             return {"ok": True, "opening": opening, "codes": need[:4], "reason": reason}
         except Exception as e:
-            return {"ok": False, "opening": None, "codes": [], "error": "%s: %s" % (type(e).__name__, e)}
+            msg = str(e) if isinstance(e, RuntimeError) else "%s: %s" % (type(e).__name__, e)
+            return {"ok": False, "opening": None, "codes": [], "error": msg}
 
     def get_long_reply_text(self):
         """给面板上的「复制要求文本」用：可以直接粘到酒馆的全局后历史指令/预设里。"""
@@ -184,7 +204,8 @@ class Api:
                     "tags": d["tags"], "creator": d["creator"]}
         except Exception as e:
             traceback.print_exc()
-            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+            msg = str(e) if isinstance(e, RuntimeError) and str(e) else "%s: %s" % (type(e).__name__, e)
+            return {"ok": False, "error": msg}
         finally:
             with self.lock:
                 self.busy.discard(cid)

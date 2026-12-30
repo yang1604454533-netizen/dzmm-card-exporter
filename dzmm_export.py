@@ -31,7 +31,7 @@ dzmm_export.py  ——  把 dzmm.ai 的角色导出成 SillyTavern(酒馆) 能�
 ⚠️ 站点 firstMes 字段全站为空字符串，所以开场白导不出来。用 --first-mes / --first-mes-file
    可以给这一批卡统一塞一段开场白；不塞的话，角色设定是完整的，开场白留空。
 """
-import argparse, base64, io, json, os, re, struct, sys, time, urllib.error, urllib.parse, urllib.request, zlib
+import argparse, base64, concurrent.futures, http.client, io, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126 Safari/537.36")
@@ -45,32 +45,298 @@ TABS = ["green_featured", "newest", "following", "for_you", "games", "newbie_rec
 
 
 # ---------------------------------------------------------------- HTTP
-def http_get(url, referer=SITE + "/", timeout=60, retries=4):
-    last = None
-    for attempt in range(retries):
+# 代理设置："" = 自动（系统代理优先，失败自动回退 curl / 直连）；"direct" = 强制直连；其余为代理地址
+_DEFAULT_PROXY = ""
+_CURL_EXE = None
+
+
+def set_default_proxy(proxy):
+    global _DEFAULT_PROXY
+    _DEFAULT_PROXY = _normalize_proxy(proxy)
+
+
+def _normalize_proxy(p):
+    p = str(p or "").strip()
+    if not p:
+        return ""
+    if p.lower() in ("direct", "none", "off", "no"):
+        return "direct"
+    if "://" not in p:
+        p = "http://" + p
+    return p
+
+
+def _mask_proxy(u):
+    """代理地址里若带账号密码，日志/提示里打码，避免泄露。"""
+    if not u:
+        return ""
+    return re.sub(r"(://)[^/@]+@", r"\1***@", str(u))
+
+
+def _sys_proxy_url():
+    try:
+        d = urllib.request.getproxies()
+        return d.get("https") or d.get("http") or None
+    except Exception:
+        return None
+
+
+def _curl_path():
+    global _CURL_EXE
+    if _CURL_EXE is None:
+        p = None
+        sysroot = os.environ.get("SystemRoot")
+        if sysroot:
+            cand = os.path.join(sysroot, "System32", "curl.exe")
+            if os.path.isfile(cand):
+                p = cand
+        if not p:
+            p = shutil.which("curl") or ""
+        _CURL_EXE = p or ""
+    return _CURL_EXE
+
+
+def _brief_text(s):
+    s = s or ""
+    m = re.search(r"(?:WinError|errno)\s*(\d+)", s, re.I)
+    code = m.group(1) if m else None
+    if "10054" in s or "10053" in s or "Connection reset" in s or "远程主机强迫关闭" in s or "远程主机强制关闭" in s:
+        return "连接被重置 (%s)" % (code or "WinError 10054")
+    if "10061" in s or "Connection refused" in s or "Failed to connect" in s:
+        return "无法连接代理或目标端口 (%s)" % (code or "WinError 10061")
+    if "10060" in s or "timed out" in s.lower() or "Timeout" in s or "timeout" in s:
+        return "连接超时 (%s)" % (code or "WinError 10060")
+    if "11001" in s or "getaddrinfo failed" in s or "Could not resolve" in s:
+        return "域名解析失败 (DNS)"
+    if "Tunnel connection failed" in s or "Proxy CONNECT" in s:
+        return "代理隧道连接失败"
+    if "IncompleteRead" in s:
+        return "下载中途断开 (IncompleteRead)"
+    if "SSL" in s or "certificate" in s.lower():
+        return "TLS/SSL 连接失败"
+    return re.sub(r"\s+", " ", s).strip()[:80] or "未知网络错误"
+
+
+def _brief_net_error(e):
+    if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
+        return _brief_net_error(e.reason)
+    return _brief_text("%s %s" % (type(e).__name__, e))
+
+
+class _CurlNetError(Exception):
+    pass
+
+
+def _default_headers(url, referer):
+    if re.search(r"\.(?:png|jpg|jpeg|webp|gif)(?:$|\?)", url, re.I) or RENDER in url or OBJECT in url:
+        accept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+    elif "/api/" in url:
+        accept = "application/json, text/plain, */*"
+    else:
+        accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    return {"User-Agent": UA, "Accept": accept, "Referer": referer, "Accept-Language": "zh-CN,zh;q=0.9"}
+
+
+def _urllib_fetch(url, headers, timeout, ptype, purl):
+    if ptype == "direct":
+        handler = urllib.request.ProxyHandler({})
+    elif ptype == "explicit":
+        handler = urllib.request.ProxyHandler({"http": purl, "https": purl})
+    else:
+        # 每次调用实时读取当前系统代理，不走 urllib.request.urlopen 的全局 _opener 缓存
+        handler = urllib.request.ProxyHandler(urllib.request.getproxies())
+    opener = urllib.request.build_opener(handler)
+    req = urllib.request.Request(url, headers=headers)
+    with opener.open(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _curl_fetch(url, headers, timeout, ptype, purl):
+    curl = _curl_path()
+    if not curl:
+        raise _CurlNetError("未找到 curl.exe")
+    fd, tmp = tempfile.mkstemp(suffix=".part")
+    os.close(fd)
+    try:
+        max_time = max(int(timeout), 90)
+        cmd = [curl, "-sS", "-L", "--connect-timeout", "15", "--max-time", str(max_time),
+               "-A", headers.get("User-Agent", UA), "-e", headers.get("Referer", SITE + "/"),
+               "-o", tmp, "-w", "%{http_code}"]
+        for k, v in headers.items():
+            if k not in ("User-Agent", "Referer"):
+                cmd += ["-H", "%s: %s" % (k, v)]
+        if ptype == "direct":
+            cmd += ["--noproxy", "*"]
+        elif ptype == "explicit":
+            cmd += ["-x", purl]
+        else:
+            sp = _sys_proxy_url()
+            if sp:
+                cmd += ["-x", sp]
+            else:
+                cmd += ["--noproxy", "*"]
+        cmd.append(url)
+        p = subprocess.run(cmd, capture_output=True, timeout=max_time + 15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if p.returncode != 0:
+            raise _CurlNetError(p.stderr.decode("utf-8", "replace") + " (curl exit %d)" % p.returncode)
+        m = re.search(r"(\d{3})\s*$", p.stdout.decode("ascii", "replace"))
+        code = int(m.group(1)) if m else 200
+        if code >= 400:
+            raise urllib.error.HTTPError(url, code, "HTTP %d" % code, {}, None)
+        with open(tmp, "rb") as f:
+            return f.read()
+    finally:
         try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": UA, "Accept": "*/*", "Referer": referer,
-                "Accept-Language": "zh-CN,zh;q=0.9",
-            })
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            last = e
-            if e.code in (429, 500, 502, 503, 504):
-                time.sleep(2.0 * (attempt + 1))
-                continue
-            raise
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _build_routes(proxy_arg):
+    p = _normalize_proxy(proxy_arg)
+    sys_p = _sys_proxy_url()
+    if p == "direct":
+        raw = [("urllib", "direct", None, "直连"), ("curl", "direct", None, "直连(curl)")]
+    elif p:
+        raw = [
+            ("urllib", "explicit", p, "指定代理(%s)" % _mask_proxy(p)),
+            ("curl", "explicit", p, "指定代理(curl)"),
+            ("urllib", "sys", None, "系统代理"),
+            ("urllib", "direct", None, "直连"),
+            ("curl", "direct", None, "直连(curl)"),
+        ]
+    else:
+        raw = [
+            ("urllib", "sys", None, "系统代理%s" % ("(%s)" % _mask_proxy(sys_p) if sys_p else "")),
+            ("curl", "sys", None, "系统代理(curl)"),
+            ("urllib", "direct", None, "直连"),
+            ("curl", "direct", None, "直连(curl)"),
+        ]
+    routes, seen = [], set()
+    for engine, ptype, purl, label in raw:
+        eff_p = purl if ptype == "explicit" else (_sys_proxy_url() if ptype == "sys" else None)
+        if ptype == "sys" and not eff_p:
+            ptype = "direct"
+            label = "直连" if engine == "urllib" else "直连(curl)"
+        key = (engine, eff_p)
+        if key in seen:
+            continue
+        seen.add(key)
+        routes.append((engine, ptype, purl, label))
+    return routes
+
+
+def http_get(url, referer=SITE + "/", timeout=40, retries=4, label=None, proxy=None):
+    """带多路自动回退的下载：系统代理 urllib -> curl(Schannel TLS) -> 直连 urllib -> 直连 curl。
+    解决 WinError 10054 连接重置、代理中途开关不生效、Python TLS 指纹被拦等问题。
+    """
+    label = label or (urllib.parse.urlparse(url).netloc or "目标站点")
+    proxy_arg = _DEFAULT_PROXY if proxy is None else proxy
+    routes = _build_routes(proxy_arg)
+    headers = _default_headers(url, referer)
+    attempts = max(1, retries // 2) if len(routes) > 1 else max(1, retries)
+    notes = []
+
+    for engine, ptype, purl, rlabel in routes:
+        for attempt in range(attempts):
+            try:
+                if engine == "curl":
+                    return _curl_fetch(url, headers, timeout, ptype, purl)
+                return _urllib_fetch(url, headers, timeout, ptype, purl)
+            except urllib.error.HTTPError as e:
+                code = e.code
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                if code == 418:
+                    raise RuntimeError(
+                        "获取%s时触发站点反爬（HTTP 418）：请先在软件内嵌窗口里打开 DZMM 完成拖动验证，稍等片刻再试，不要连续猛点。" % label)
+                if code == 404:
+                    raise RuntimeError("%s返回 404：这张卡可能已被作者删除或转为私密。" % label)
+                if code in (429, 500, 502, 503, 504):
+                    if attempt + 1 < attempts:
+                        time.sleep(2.0 * (attempt + 1))
+                        continue
+                    notes.append("%s: HTTP %d" % (rlabel, code))
+                    break
+                notes.append("%s: HTTP %d" % (rlabel, code))
+                break
+            except Exception as e:
+                brief = _brief_net_error(e)
+                if attempt + 1 < attempts:
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                notes.append("%s: %s" % (rlabel, brief))
+
+    joined = "；".join(notes)
+    has_reset = any(k in joined for k in ("10054", "10053", "重置", "10061", "10060", "超时"))
+    lines = []
+    host = urllib.parse.urlparse(url).netloc or url
+    if has_reset:
+        lines.append("获取「%s」(%s) 网络连接失败（连接被重置/超时）：" % (label, host))
+    else:
+        lines.append("获取「%s」(%s) 失败：" % (label, host))
+    lines.append("各线路尝试结果：" + joined)
+    sys_p = _sys_proxy_url()
+    if sys_p:
+        lines.append("当前系统代理为 %s。建议：① 切换代理节点后直接重试（无需重启软件，会实时读取最新代理）；② 若代理不稳，可在右下角面板「代理」栏填入你的代理端口（如 127.0.0.1:7890）或填 direct 强制直连，并点「测网络」确认哪条路通。" % _mask_proxy(sys_p))
+    else:
+        lines.append("当前未检测到系统代理（直连模式）。若你的网络访问 DZMM 或封面服务器(pxlorbit.com)被重置，通常需要开启代理/VPN：开启后可直接重试（无需重启软件），或在面板「代理」栏手动填入代理端口（如 127.0.0.1:7890）。若代理开着但系统代理没生效，也同样在「代理」栏填端口即可。")
+    raise RuntimeError("\n".join(lines))
+
+
+def diagnose_network():
+    """轻量并发检测 系统代理 / 指定代理 / 直连 能否连上 DZMM（只取 favicon 前 64 字节）。"""
+    url = SITE + "/favicon.ico"
+    checks = []
+    sys_p = _sys_proxy_url()
+    if sys_p:
+        checks.append(("系统代理(%s)" % _mask_proxy(sys_p), ("sys", None)))
+    dp = _normalize_proxy(_DEFAULT_PROXY)
+    if dp and dp != "direct":
+        checks.append(("指定代理(%s)" % _mask_proxy(dp), ("explicit", dp)))
+    checks.append(("直连(不走代理)", ("direct", None)))
+
+    def probe(item):
+        name, (ptype, purl) = item
+        t0 = time.time()
+        try:
+            if ptype == "direct":
+                handler = urllib.request.ProxyHandler({})
+            elif ptype == "explicit":
+                handler = urllib.request.ProxyHandler({"http": purl, "https": purl})
+            else:
+                handler = urllib.request.ProxyHandler(urllib.request.getproxies())
+            op = urllib.request.build_opener(handler)
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with op.open(req, timeout=10) as r:
+                r.read(64)
+            return {"name": name, "ok": True, "ms": int((time.time() - t0) * 1000), "msg": "可连通"}
         except Exception as e:
-            last = e
-            time.sleep(1.5 * (attempt + 1))
-    raise last
+            return {"name": name, "ok": False, "ms": int((time.time() - t0) * 1000), "msg": _brief_net_error(e)}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(checks))) as ex:
+        results = list(ex.map(probe, checks))
+    ok_any = any(r["ok"] for r in results)
+    if results and all(r["ok"] for r in results):
+        advice = "各条线路都能连通 DZMM，可以直接导出。"
+    elif any(r["ok"] and r["name"].startswith("系统代理") for r in results):
+        advice = "系统代理能连通，请保持代理开启后重试导出（工具会自动回退可用线路）。"
+    elif any(r["ok"] and r["name"].startswith("指定代理") for r in results):
+        advice = "你填写的指定代理能连通，可以直接重试导出。"
+    elif any(r["ok"] for r in results):
+        advice = "只有「直连」能连通！若代理软件没开，在「代理」栏填 direct 或留空即可自动走直连。"
+    else:
+        advice = "所有线路都连不上 DZMM：请检查网络或代理/VPN 是否正常工作，或更换节点后再试。"
+    return {"ok": ok_any, "results": results, "advice": advice}
 
 
 def trpc(proc, payload):
     body = {"json": payload, "meta": {"values": {"categoryName": ["undefined"]}, "v": 1}}
     url = "%s/api/trpc/%s?input=%s" % (SITE, proc, urllib.parse.quote(json.dumps(body, ensure_ascii=False)))
-    return json.loads(http_get(url).decode("utf-8"))
+    return json.loads(http_get(url, label="榜单接口 %s" % proc).decode("utf-8"))
 
 
 # ---------------------------------------------------------------- RSC 解析
@@ -143,7 +409,7 @@ def tags_of(block):
 
 def fetch_card(card_id):
     page = "%s/character/%d" % (SITE, card_id)
-    html = http_get(page).decode("utf-8", "replace")
+    html = http_get(page, label="角色页面 %d" % card_id).decode("utf-8", "replace")
     i = html.find("characterData:")
     if i < 0:
         raise RuntimeError("页面里没有 characterData（卡片可能已删除/需要登录）")
@@ -251,7 +517,7 @@ def get_checkpoints(card_id, creator_id=None):
     body = {"json": {"cardId": int(card_id), "creatorId": creator_id}}
     url = "%s/api/trpc/card.getPageSections?input=%s" % (
         SITE, urllib.parse.quote(json.dumps(body, ensure_ascii=False)))
-    j = json.loads(http_get(url, referer="%s/character/%s" % (SITE, card_id)).decode("utf-8"))
+    j = json.loads(http_get(url, referer="%s/character/%s" % (SITE, card_id), label="对话分享列表").decode("utf-8"))
     return (j.get("result", {}).get("data", {}).get("json", {}) or {}).get("checkpoints") or []
 
 
@@ -412,14 +678,14 @@ def opening_probe(card_id, max_checks=8):
     need = []
     try:
         cps = get_checkpoints(card_id, d.get("creator_id"))
-    except Exception:
-        return None, need
+    except Exception as e:
+        raise RuntimeError("获取对话分享列表失败：%s" % e)
     for idx, c in enumerate(cps[:max_checks]):
         code = c.get("shareCode")
         if not code:
             continue
         try:
-            h = http_get("%s/share/%s" % (SITE, code), referer=d["page"]).decode("utf-8", "replace")
+            h = http_get("%s/share/%s" % (SITE, code), referer=d["page"], label="对话分享页").decode("utf-8", "replace")
         except Exception:
             continue
         txt, need_login, _ = parse_share_opening(h)
@@ -445,7 +711,7 @@ def opening_from_card(d, max_checks=8, verbose=False):
         if not code:
             continue
         try:
-            h = http_get("%s/share/%s" % (SITE, code), referer=d["page"]).decode("utf-8", "replace")
+            h = http_get("%s/share/%s" % (SITE, code), referer=d["page"], label="对话分享页").decode("utf-8", "replace")
         except Exception:
             continue
         txt, need_login, _ = parse_share_opening(h)
@@ -464,7 +730,7 @@ def ids_from_tab(tab):
 
 def ids_from_creator(who):
     url = who if who.startswith("http") else "%s/user/%s" % (SITE, who)
-    html = http_get(url).decode("utf-8", "replace")
+    html = http_get(url, label="作者主页").decode("utf-8", "replace")
     ids, seen = [], set()
     for m in re.findall(r"/character/(\d{3,})", html):
         if m not in seen:
@@ -496,7 +762,7 @@ def export_one(cid, outdir, opener, write_json, skip_existing=True, json_only=Fa
     cu = cover_url(d["cover_render"])
     if not cu:
         raise RuntimeError("拿不到封面地址")
-    png = add_text_chunk(to_png(http_get(cu, referer=d["page"])), "chara",
+    png = add_text_chunk(to_png(http_get(cu, referer=d["page"], label="封面原图")), "chara",
                          base64.b64encode(json.dumps(build_v2(d), ensure_ascii=False).encode("utf-8")).decode("ascii"))
     open(path, "wb").write(png)
     if write_json:
@@ -522,7 +788,11 @@ def main():
     ap.add_argument("--auto-opening", action="store_true",
                     help="自动从该卡的对话分享里抓开场白（不用登录，仅对完整公开且首条为角色发言的分享有效）")
     ap.add_argument("--no-skip", action="store_true", help="覆盖已存在的文件")
+    ap.add_argument("--proxy", default=None,
+                    help="指定代理地址（如 http://127.0.0.1:7890 或直接写 127.0.0.1:7890），填 direct 强制直连；默认自动尝试系统代理与直连")
     a = ap.parse_args()
+    if a.proxy is not None:
+        set_default_proxy(a.proxy)
 
     opener = a.first_mes
     if a.first_mes_file:

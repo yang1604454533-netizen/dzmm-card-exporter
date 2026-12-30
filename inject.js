@@ -9,7 +9,7 @@
 
   var S = {
     ready: false, outdir: '', clickMode: true, overwrite: false, autoOpening: true, longReply: true,
-    opener: '', busy: 0, collapsed: false, logs: [], lastId: null
+    opener: '', proxy: '', busy: 0, collapsed: false, logs: [], lastId: null
   };
   var ui = {};
   var kit = W.__dzmmKit = { installed: true, refresh: function () { try { buildUI(); } catch (e) {} } };
@@ -61,13 +61,15 @@
     '#dzmmkit-panel .dir{flex:1;font-size:11px;color:#8ad0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}',
     '#dzmmkit-panel textarea{width:100%;height:52px;resize:vertical;background:#12141b;color:#e8eaf0;border:1px solid rgba(255,255,255,.16);border-radius:7px;padding:6px;font:12px/1.45 inherit}',
     '#dzmmkit-panel input[type=checkbox]{accent-color:#4f8cff;margin:0 2px 0 0}',
+    '#dzmmkit-panel input[type=text]{background:#12141b;color:#e8eaf0;border:1px solid rgba(255,255,255,.16);border-radius:6px;padding:3px 6px;font:11px/1.4 "Microsoft YaHei",sans-serif;outline:none}',
+    '#dzmmkit-panel input[type=text]:focus{border-color:#4f8cff}',
     '#dzmmkit-panel .chk{display:flex;align-items:center;gap:4px;color:#c9cddb;font-size:12px;cursor:pointer;user-select:none}',
     '#dzmmkit-panel .btns{display:flex;gap:6px;flex-wrap:wrap}',
     '#dzmmkit-panel .btn{all:unset;cursor:pointer;padding:5px 10px;border-radius:7px;background:rgba(255,255,255,.1);color:#e8eaf0;font-size:12px}',
     '#dzmmkit-panel .btn:hover{background:rgba(255,255,255,.2)}',
     '#dzmmkit-panel .btn.pri{background:#3b6fe0}#dzmmkit-panel .btn.pri:hover{background:#4a7ff0}',
-    '#dzmmkit-log{margin-top:8px;max-height:104px;overflow:auto;font-size:11px;color:#9aa3b8;border-top:1px solid rgba(255,255,255,.1);padding-top:6px}',
-    '#dzmmkit-log div{margin-bottom:2px;word-break:break-all}',
+    '#dzmmkit-log{margin-top:8px;max-height:130px;overflow:auto;font-size:11px;color:#9aa3b8;border-top:1px solid rgba(255,255,255,.1);padding-top:6px;user-select:text}',
+    '#dzmmkit-log div{margin-bottom:3px;word-break:break-all;white-space:pre-wrap}',
     '#dzmmkit-log .ok{color:#6ee7a8}#dzmmkit-log .err{color:#ff8f8f}',
     '#dzmmkit-export{position:fixed;z-index:2147482999;display:none;all:unset;cursor:pointer;',
     'padding:7px 12px;border-radius:9px;background:#3b6fe0;color:#fff;font:600 13px/1 "Microsoft YaHei",sans-serif;',
@@ -75,7 +77,7 @@
     '#dzmmkit-export:hover{background:#4a7ff0}',
     '#dzmmkit-export[data-busy="1"]{background:#7a5cf0}',
     '#dzmmkit-toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:2147483001;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}',
-    '#dzmmkit-toast div{background:rgba(20,22,30,.97);border:1px solid rgba(255,255,255,.18);color:#e8eaf0;padding:9px 16px;border-radius:9px;font:13px/1.4 "Microsoft YaHei",sans-serif;box-shadow:0 8px 26px rgba(0,0,0,.5);max-width:70vw}',
+    '#dzmmkit-toast div{background:rgba(20,22,30,.97);border:1px solid rgba(255,255,255,.18);color:#e8eaf0;padding:9px 16px;border-radius:9px;font:13px/1.4 "Microsoft YaHei",sans-serif;box-shadow:0 8px 26px rgba(0,0,0,.5);max-width:70vw;white-space:pre-wrap}',
     '#dzmmkit-toast div.ok{border-color:#2f8f5b}#dzmmkit-toast div.err{border-color:#a33}#dzmmkit-toast div.busy{border-color:#5a5ad0}'
   ].join('');
 
@@ -123,6 +125,11 @@
       '    <button class="btn" id="dzmmkit-open">打开目录</button>',
       '    <button class="btn" id="dzmmkit-json">导出JSON</button>',
       '  </div>',
+      '  <div class="row" style="margin-top:8px;margin-bottom:0">',
+      '    <span class="lbl" title="遇到 WinError 10054 连接重置时：填代理端口如 127.0.0.1:7890，或填 direct 强制直连，留空则自动尝试">代理</span>',
+      '    <input type="text" id="dzmmkit-proxy" style="flex:1;min-width:0" placeholder="可选，如 127.0.0.1:7890" title="WinError 10054 时用：填代理端口（如 127.0.0.1:7890），填 direct 强制直连，留空自动">',
+      '    <button class="btn" id="dzmmkit-testnet" title="测试当前网络走代理和直连分别能不能连上 DZMM">测网络</button>',
+      '  </div>',
       '  <div id="dzmmkit-log"></div>',
       '</div>'
     ].join('');
@@ -148,6 +155,19 @@
     document.getElementById('dzmmkit-long').addEventListener('change', function () { S.longReply = this.checked; });
     document.getElementById('dzmmkit-copyphi').addEventListener('click', function () { copyPhi(); });
     document.getElementById('dzmmkit-opener').addEventListener('change', function () { S.opener = this.value; });
+    document.getElementById('dzmmkit-proxy').addEventListener('change', function () {
+      var v = this.value;
+      api('set_proxy', [v]).then(function (r) {
+        if (r && r.ok) {
+          S.proxy = r.proxy || '';
+          syncPanel();
+          log('代理已保存：' + (S.proxy ? S.proxy : '自动（系统代理优先，失败回退直连）'), 'ok');
+        } else {
+          toast((r && r.error) || '代理设置保存失败', 'err');
+        }
+      }).catch(function (e) { toast('代理设置失败：' + e.message, 'err'); });
+    });
+    document.getElementById('dzmmkit-testnet').addEventListener('click', function () { runNetTest(); });
 
     try { if (localStorage.getItem('dzmmkit.collapsed') === '1') { S.collapsed = true; p.classList.add('collapsed'); document.getElementById('dzmmkit-min').textContent = '+'; } } catch (e) {}
     syncPanel();
@@ -164,6 +184,23 @@
     var ao = document.getElementById('dzmmkit-autoop'); if (ao) ao.checked = !!S.autoOpening;
     var lr = document.getElementById('dzmmkit-long'); if (lr) lr.checked = !!S.longReply;
     var op = document.getElementById('dzmmkit-opener'); if (op && op.value !== S.opener) op.value = S.opener || '';
+    var px = document.getElementById('dzmmkit-proxy'); if (px && document.activeElement !== px && px.value !== (S.proxy || '')) px.value = S.proxy || '';
+  }
+
+  function runNetTest() {
+    var b = toast('正在测试网络（代理 / 直连，约几秒到十秒）…', 'busy');
+    api('test_network', []).then(function (r) {
+      if (b) b.remove();
+      if (!r) return;
+      (r.results || []).forEach(function (it) {
+        log('网络测试 · ' + it.name + '：' + (it.ok ? ('OK (' + it.ms + 'ms)') : it.msg), it.ok ? 'ok' : 'err');
+      });
+      log('网络测试结论：' + (r.advice || ''), r.ok ? 'ok' : 'err');
+      toast(r.advice || '测试完成', r.ok ? 'ok' : 'err', 7000);
+    }).catch(function (e) {
+      if (b) b.remove();
+      toast('网络测试失败：' + e.message, 'err');
+    });
   }
 
   function toast(msg, kind, ms) {
@@ -351,6 +388,9 @@
   function grabOpening(cardId) {
     if (openingCache[cardId]) return Promise.resolve({ ok: true, text: openingCache[cardId], cached: true });
     return api('get_checkpoints', [String(cardId)]).then(function (r) {
+      if (r && r.ok === false) {
+        return { ok: false, reason: r.error || '获取对话分享失败' };
+      }
       if (r && r.opening) {                    // Python 侧免登录就挖到了
         openingCache[cardId] = r.opening;
         return { ok: true, text: r.opening, free: true };
@@ -409,8 +449,9 @@
         toast('抓到 ' + r.text.length + ' 字，已填进开场白框', 'ok');
         log('开场白已填入输入框（' + r.text.length + ' 字）', 'ok');
       } else {
-        toast('没抓到：' + openingReasonText(r.reason), 'err', 4200);
-        log('抓开场白失败：' + openingReasonText(r.reason), 'err');
+        var rtxt = openingReasonText(r.reason);
+        toast('没抓到开场白：' + (rtxt.length > 46 ? rtxt.slice(0, 46) + '…（详见日志）' : rtxt), 'err', 4500);
+        log('抓开场白失败：' + rtxt, 'err');
       }
     });
   }
@@ -452,7 +493,9 @@
         log((r.skipped ? '跳过 ' : '保存 ') + r.name + (r.file ? '  →  ' + r.file : ''), 'ok');
       } else {
         var e = (r && r.error) || '未知错误';
-        toast('导出失败：' + e, 'err'); log('失败 ' + id + '：' + e, 'err');
+        var firstLine = String(e).split('\n')[0];
+        toast('导出失败：' + (firstLine.length > 70 ? firstLine.slice(0, 70) + '…' : firstLine) + '（原因与解决办法见右下角日志）', 'err', 9000);
+        log('失败 ' + id + '：\n' + e, 'err');
       }
     }).catch(function (e) {
       toast('导出失败：' + (e && e.message ? e.message : e), 'err');
@@ -540,6 +583,7 @@
       if (!s) return;
       S.outdir = s.outdir || ''; S.clickMode = !!s.click_mode;
       S.overwrite = !!s.overwrite; S.opener = s.opener || '';
+      S.proxy = s.proxy || '';
       S.longReply = s.long_reply !== false;
       S.ready = true; syncPanel();
       log('就绪。保存目录：' + S.outdir, 'ok');
