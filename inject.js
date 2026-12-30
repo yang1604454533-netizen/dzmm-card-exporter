@@ -161,7 +161,7 @@
       api('set_full_fields', [this.checked]);
     });
     document.getElementById('dzmmkit-copyphi').addEventListener('click', function () { copyPhi(); });
-    document.getElementById('dzmmkit-opener').addEventListener('change', function () { S.opener = this.value; });
+    document.getElementById('dzmmkit-opener').addEventListener('change', function () { S.opener = this.value; api('set_opener', [S.opener]); });
     document.getElementById('dzmmkit-proxy').addEventListener('change', function () {
       var v = this.value;
       api('set_proxy', [v]).then(function (r) {
@@ -523,7 +523,8 @@
         var ta = document.getElementById('dzmmkit-opener');
         if (ta) ta.value = r.text;
         S.opener = r.text;
-        toast('抓到 ' + r.text.length + ' 字，已填进开场白框', 'ok');
+        api('set_opener', [S.opener]);
+        toast('抓到 ' + r.text.length + ' 字，已填进开场白框（会套用到后续导出，清空输入框即恢复自动抓）', 'ok', 4500);
         log('开场白已填入输入框（' + r.text.length + ' 字）', 'ok');
       } else {
         var rtxt = openingReasonText(r.reason);

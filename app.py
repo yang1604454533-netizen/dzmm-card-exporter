@@ -106,6 +106,12 @@ class Api:
         save_config(self.cfg)
         return {"ok": True}
 
+    def set_opener(self, text):
+        """只保存用户在输入框里手动指定的开场白覆盖；自动抓到的开场白绝不写进这里。"""
+        self.cfg["opener"] = str(text or "")
+        save_config(self.cfg)
+        return {"ok": True}
+
     def set_full_fields(self, on):
         self.cfg["full_fields"] = bool(on)
         save_config(self.cfg)
@@ -205,9 +211,8 @@ class Api:
                 extra_fields=extra_fields,
             )
             self.cfg["long_reply"] = bool(long_reply)
-            # 记住这次用的开场白，下次打开面板还是它
-            if opener:
-                self.cfg["opener"] = opener
+            # 注意：opener 参数是本次导出的最终开场白（含自动抓取的），不能存进手动覆盖 cfg['opener']，
+            # 否则下次启动会把上一张卡的开场白套到所有新卡上。手动覆盖由 set_opener 单独保存。
             self.cfg["overwrite"] = bool(overwrite)
             save_config(self.cfg)
             return {"ok": True, "skipped": st == "skip", "name": d["name"],
