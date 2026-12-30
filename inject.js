@@ -273,7 +273,8 @@
 
   var CARD_FIELD_KEYS = ['description', 'personality', 'scenario', 'system_prompt', 'systemPrompt',
     'character_book', 'lorebooks', 'first_mes', 'firstMes', 'opening', 'chat_history',
-    'creator_notes', 'creatorNotes', 'mes_example', 'mesExample'];
+    'creator_notes', 'creatorNotes', 'mes_example', 'mesExample',
+    'firstMessage', 'openingMessages'];
 
   function cardBody(j) {
     return (j && typeof j === 'object' && j.data && typeof j.data === 'object') ? j.data : j;
@@ -372,6 +373,25 @@
     return '';
   }
 
+  // card.getQuickChatPreview 返回的 firstMessage / openingMessages 是真实开场白
+  function firstFromPreview(j) {
+    if (!j || typeof j !== 'object') return '';
+    var fm = j.firstMessage || j.first_message;
+    if (typeof fm === 'string' && fm.trim()) return fm.trim();
+    var om = j.openingMessages || j.opening_messages;
+    if (Array.isArray(om)) {
+      for (var i = 0; i < Math.min(om.length, 4); i++) {
+        var m = om[i];
+        if (!m || typeof m !== 'object') continue;
+        var role = String(m.role || '').toLowerCase();
+        if (role === 'user' || role === 'persona' || role === 'human') continue;
+        var c = m.content || m.mes || m.text;
+        if (typeof c === 'string' && c.trim()) return c.trim();
+      }
+    }
+    return '';
+  }
+
   function peekRawFirstMes(cands) {
     if (!Array.isArray(cands)) return '';
     for (var i = 0; i < cands.length; i++) {
@@ -383,6 +403,8 @@
       if (typeof fm === 'string' && fm.trim()) return fm.trim();
       var ch = firstFromChatHistory(d.chat_history);
       if (ch) return ch;
+      var pv = firstFromPreview(d);
+      if (pv) return pv;
     }
     return '';
   }

@@ -785,11 +785,13 @@ def ids_from_creator(who):
 
 
 # ---------------------------------------------------------------- 完整卡设定（多接口取原始数据）
-# 站点把「性格/场景/系统指令/世界书」等完整卡面数据藏在需登录的接口后面：
-#   card.getById            匿名可用，但非作者卡的 rawdata 为空对象（实测确认）
-#   card.getForChat         登录后对任意公开卡返回完整卡数据（聊天页用它取角色卡）
-#   card.getQuickChatPreview 登录后的快速预览接口，作为补充来源
-#   studio.getCharacterCard 创作者工作台完整卡（他人卡可能 401，试一下无妨）
+# 实测结论（2026-12 登录态验证）：
+#   card.getById            匿名可用；非作者卡 rawdata 为空，作者自己的卡有完整 rawData
+#   card.getForChat         登录后对任意公开卡返回公开面数据（简介/作者备注/推荐回复等 22 键）
+#   card.getQuickChatPreview 登录后返回真实开场白（firstMessage / openingMessages）
+#   studio.getCharacterCard 创作者工作台完整卡：作者本人 200，他人卡 404「无法访问」
+# 也就是说：性格/场景/系统指令/世界书只对卡作者本人下发；他人卡能拿全的是
+# 公开面 + 作者备注 + 开场白 + 推荐回复。自己的卡则能通过 studio 接口拿到完整 v3 数据。
 # 这里逐个尝试并把返回的原始 JSON 收集成候选列表，交给 extract_card_extra_fields 解析。
 RAW_CARD_SOURCES = (
     ("card.getById", "cardId", ("rawdata", "rawData", "raw_data")),
@@ -808,7 +810,8 @@ def _has_card_content(j):
         return False
     for k in ("description", "personality", "scenario", "system_prompt", "systemPrompt",
               "character_book", "lorebooks", "first_mes", "firstMes", "opening",
-              "chat_history", "creator_notes", "creatorNotes", "mes_example", "mesExample"):
+              "chat_history", "creator_notes", "creatorNotes", "mes_example", "mesExample",
+              "firstMessage", "openingMessages"):
         v = d.get(k)
         if isinstance(v, str) and v.strip():
             return True
@@ -979,6 +982,28 @@ def _first_mes_from_chat_history(ch):
     return ""
 
 
+def _first_mes_from_preview(j):
+    """card.getQuickChatPreview 的返回里 firstMessage / openingMessages 是真实开场白。
+    取 firstMessage 字符串；没有就从 openingMessages 里取第一条非用户消息。"""
+    if not isinstance(j, dict):
+        return ""
+    fm = j.get("firstMessage") or j.get("first_message")
+    if isinstance(fm, str) and fm.strip():
+        return _clean_str(fm, 100000)
+    om = j.get("openingMessages") or j.get("opening_messages")
+    if isinstance(om, list):
+        for m in om[:4]:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "").strip().lower()
+            if role in ("user", "persona", "human"):
+                continue
+            c = _clean_str(m.get("content") or m.get("mes") or m.get("text"), 100000)
+            if c:
+                return c
+    return ""
+
+
 def extract_card_extra_fields(raw_candidates):
     """从若干原始卡数据候选中尽力提取完整设定字段，返回 (extra_dict, 已提取到的重要字段中文名列表)。
     接受：单个候选或候选列表（按优先级排列，靠前的非空字段优先）。
@@ -1015,6 +1040,9 @@ def extract_card_extra_fields(raw_candidates):
         if not extra.get("first_mes"):
             # v3 卡的开场对话存在 chat_history 里，取第一条角色消息作开场白回退
             put("first_mes", _first_mes_from_chat_history(d.get("chat_history")))
+        if not extra.get("first_mes"):
+            # getQuickChatPreview 返回的 firstMessage / openingMessages
+            put("first_mes", _first_mes_from_preview(d))
         put("creator_notes", _clean_str(d.get("creator_notes")) or _clean_str(d.get("creatorNotes")))
 
         cb = _clean_character_book(d.get("character_book"), _clean_str(d.get("name"), 200))
