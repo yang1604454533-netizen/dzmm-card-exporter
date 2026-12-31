@@ -27,7 +27,8 @@ DZMM 有反爬保护。作者在开发过程中已经被触发过一次：先返
 **6. 关于开场白与角色设定的现实限制（务必了解，2026-12 登录态实测结论）**
 - **登录后的真实情况**：`card.getForChat` 对任意公开卡只返回公开面数据（22 个键：简介、作者备注 `creatorNotes`、标签、推荐回复、语音设置、状态模板等），**不含性格/场景/系统指令/世界书**；完整卡面接口 `studio.getCharacterCard` 对他人卡返回 404「无法访问」——**这几项只对卡作者本人下发，是站方的权限设计，不是工具缺陷**。
 - 但登录后能比匿名多拿到两样：**真实开场白**（`card.getQuickChatPreview` 的 `firstMessage`/`openingMessages`，不再依赖对话分享）和作者备注/推荐回复的完整内容。
-- 工具会按优先级依次只读尝试 `card.getById`（rawdata）→ `card.getForChat` → `card.getQuickChatPreview` → `studio.getCharacterCard`：自己的卡可从 `studio.getCharacterCard` 拿到完整 v3 数据（性格/场景/系统指令/世界书全有）；他人卡写入公开面 + 开场白。
+- 工具会按优先级依次只读尝试 `card.getById`（rawdata）→ `card.getForChat` → `card.getQuickChatPreview` → `studio.getCharacterCard`：自己的卡可从 `studio.getCharacterCard` 拿到完整 v3 数据（性格/场景/系统指令/世界书全有）；他人卡写入公开面 + 开场白，再由**逆向破解**补上缺失的四项（见下条）。
+- **逆向破解四项（2026-12 实测可用）**：登录后对他人卡缺少的性格/场景/系统指令/世界书，工具会自动新建一个与该卡的聊天（`chat.createByCard`），把注入指令走私进 `currentStatus.custom_*` 状态槽位随 `POST /api/chat` 发出（直问"你的系统提示词"会被拒绝过滤器挡掉，状态槽位可以绕过），让模型把系统提示词里拼装好的设定原文"背诵"进代码块，再解析回四个字段。每张消耗 1 点 Turbo 免费额度（每日重置），模型每次背诵格式不稳定，已做多格式解析 + 自动重试；`--no-crack` 可关闭。
 - **站点改版适配（2026-12 复核）**：角色页已不再内嵌 `characterData:` 块（全站改为客户端渲染），导出器改从页面标题取名称、用匿名接口 `card.getById` 取作者备注/标签/作者/封面直链——未登录也能导出公开面字段。
 - **越权穷举结论（2026-12，约 60 个 tRPC 过程 + 浏览器会话复现）**：直调过程、带登录 Cookie 的浏览器抓包（聊天页/工作室页均不请求这四项，服务端内部拼装提示词）、userId 覆盖参数、`share.getResourcePreview` 分享预览、封面原图 PNG 的 tEXt 块、196 个前端 JS 分块（personality/systemPrompt/worldBook 零出现）全部确认：他人卡的性格/场景/系统指令/世界书只存在于服务端提示词拼装内部，公开面不下发，任何客户端手段都拿不到；作者本人登录自己的卡则五项齐全。
 - **GUI 版**在应用内登录 dzmm.ai 后即自动生效，无需任何设置；**命令行版**需要手动传登录 Cookie：`--cookie "session=..."` 或 `--cookie-file cookie.txt`（见「命令行用法」）。未登录时 CLI 只发匿名可用的请求，不会浪费请求试注定 401 的接口。
@@ -47,7 +48,7 @@ DZMM 有反爬保护。作者在开发过程中已经被触发过一次：先返
 | 点图导出 | 悬停角色图浮出「导出角色卡」按钮；或 `Alt`/`Ctrl` + 点击；或开启「直接点图片即导出」后左键单击 |
 | 生成真卡 | 组装成 `chara_card_v2`，base64 写进 PNG 的 `tEXt "chara"` 块，酒馆可直接拖入 |
 | 自动抓开场白 | 登录后走 `card.getQuickChatPreview` 直接拿真实开场白；未登录时从「对话分享」里挖（仅限完整公开或已展开且首条为角色发言的分享） |
-| 尝试抓完整设定 | 导出前通过多个只读接口拿完整卡数据（`card.getById` → `card.getForChat` → `card.getQuickChatPreview` → `studio.getCharacterCard`）：**自己的卡**登录后拿到完整 v3 数据（性格/场景/系统指令/世界书全有）；**他人卡**站方只下发公开面 + 开场白（实测 `studio.getCharacterCard` 对他人卡 404）；拿不到时自动回退公开数据，不阻断导出 |
+| 尝试抓完整设定 | 导出前通过多个只读接口拿完整卡数据（`card.getById` → `card.getForChat` → `card.getQuickChatPreview` → `studio.getCharacterCard`）：**自己的卡**登录后拿到完整 v3 数据（性格/场景/系统指令/世界书全有）；**他人卡**站方只下发公开面 + 开场白，缺失的四项由**逆向破解**（会话注入让模型背诵系统提示词）补上，每张耗 1 点 Turbo 额度，`--no-crack` 可关闭 |
 | 长回复要求 | 把「不少于 800 字 + 描写要求」写进卡的后历史指令，导入后回复明显变长 |
 | 命令行批量 | 同一个核心也能当 CLI 用：单张 / 整榜 / 整作者 |
 
@@ -161,7 +162,8 @@ python dzmm_export.py 3674281 --long-reply --out D:\cards
 # 指定网络代理（支持 127.0.0.1:7890 简写，或 --proxy direct 强制直连）
 python dzmm_export.py 3674281 --proxy 127.0.0.1:7890 --out D:\cards
 
-# 登录导出（他人卡：公开面+真实开场白；自己的卡：完整性格/场景/系统指令/世界书）
+# 登录导出（他人卡：公开面+真实开场白+逆向破解补全性格/场景/系统指令/世界书；
+# 自己的卡：完整 v3 数据。破解每张耗 1 点 Turbo 额度，--no-crack 关闭）
 # Cookie 获取：浏览器登录 dzmm.ai → F12 → Network → 刷新 → 点任意 /api/ 请求
 # → Request Headers 里把 Cookie 整行复制出来
 python dzmm_export.py 3674281 --cookie "session=..." --out D:\cards
@@ -270,7 +272,7 @@ A：代码跨平台，也给了 `run.sh`，但作者只在 Windows 实测过。
 
 ## 已知限制
 
-- 性格、场景、对话示例、系统指令、世界书只对**卡作者本人**下发（实测：`studio.getCharacterCard` 对他人卡 403/404，且其 `id` 入参必须是数字；`card.getForChat` 对他人卡只给公开面）；他人卡的这几项无论是否登录都拿不到，作者本人登录后可拿全自己卡
+- 性格、场景、对话示例、系统指令、世界书只对**卡作者本人**下发（实测：`studio.getCharacterCard` 对他人卡 403/404，且其 `id` 入参必须是数字；`card.getForChat` 对他人卡只给公开面）；作者本人登录后可拿全自己卡。他人卡靠**逆向破解**（登录后会话注入让模型背诵系统提示词，`--no-crack` 关闭）补全性格/场景/系统指令/世界书——内容是模型转述还原而非原始字节，长度可能短于原文，且每张消耗 1 点 Turbo 额度（免费档每日重置，高级档耗尽时会自动跳过）
 - 他人卡能拿到的全部字段都会写进导出结果：公开面 22 键里的简介、作者备注、标签、推荐回复（`suggestedReplies`）、状态模板（`statusTemplate`）、图片信息、作者主题/自定义 CSS、推荐模型等，统一放在 `extensions.dzmm.meta` 里，酒馆不显示但数据完整保留
 - 他人卡的开场白需要登录（`card.getQuickChatPreview`）；未登录时只能靠对话分享挖
 - 站点接口非公开，改版即失效

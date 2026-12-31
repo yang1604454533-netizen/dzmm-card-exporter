@@ -184,7 +184,8 @@ class Api:
         return {"ok": True, "text": core.LONG_REPLY_PHI}
 
     # ---------------- 导出 ----------------
-    def export_card(self, card_id, opener="", overwrite=False, json_only=False, long_reply=True, raw_candidates=None):
+    def export_card(self, card_id, opener="", overwrite=False, json_only=False, long_reply=True,
+                    raw_candidates=None, crack_text=""):
         m = re.search(r"(\d{3,})", str(card_id))
         if not m:
             return {"ok": False, "error": "无效的角色 id：%s" % card_id}
@@ -200,6 +201,17 @@ class Api:
                 extra_fields, extra_labels = core.extract_card_extra_fields(raw_candidates)
             except Exception:
                 extra_fields, extra_labels = {}, []
+            # 逆向破解：页内会话注入取回的模型背诵文本，解析回缺失的设定字段
+            if crack_text:
+                try:
+                    cracked = core._parse_crack_dump(str(crack_text), "")
+                    for k, v in cracked.items():
+                        if v and not extra_fields.get(k):
+                            extra_fields[k] = v
+                    if cracked:
+                        extra_labels = [cn for key, cn in core.EXTRA_FIELD_LABELS if extra_fields.get(key)]
+                except Exception:
+                    pass
             outdir = self.cfg["outdir"]
             os.makedirs(outdir, exist_ok=True)
             # 接口有返回但一个完整设定字段都没解析出来时，把原始候选存盘，便于排查站方接口改动
