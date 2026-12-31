@@ -1194,14 +1194,62 @@ def _sse_text(raw):
     return outcome, "".join(tokens)
 
 
+def _split_worldbook_entries(w):
+    """尝试把世界书文本按编号行（1. / 1、 / ① / (1)）拆成多条条目，
+    「关键词：…」行提取为 keys。拆出至少 2 条且至少 1 条带关键词才算成功，
+    否则返回空列表（调用方退回单条合并）。"""
+    parts = re.split(r"(?:^|\n)\s*(?:\d{1,2}\s*[.、．)）]|[①②③④⑤⑥⑦⑧⑨⑩])\s*", "\n" + w)
+    out = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        keys = []
+        m = re.search(r"关键词[:：]\s*([^\n]+)", part)
+        if m:
+            keys = [k.strip() for k in re.split(r"[,，、/]", m.group(1)) if k.strip()]
+            part = re.sub(r"关键词[:：][^\n]*\n?", "", part).strip()
+        if not part:
+            continue
+        lines = part.splitlines()
+        if len(lines) >= 2 and len(lines[0]) <= 20:
+            comment, content = lines[0].strip(), "\n".join(lines[1:]).strip()
+        else:
+            comment, content = "世界条目", part
+        if content:
+            out.append({"comment": comment, "content": content, "keys": keys,
+                        "constant": True, "enabled": True})
+    if len(out) >= 2 and any(e["keys"] for e in out):
+        return out
+    return []
+
+
+def _worldbook_from(w, card_name):
+    """世界书字段 -> 酒馆 character_book：能拆条就多条，拆不出退回单条合并。"""
+    entries = _split_worldbook_entries(w)
+    if not entries:
+        entries = [{"comment": "世界资料（逆向还原）", "content": w,
+                    "keys": [], "constant": True, "enabled": True}]
+    return {"name": card_name or "", "entries": entries}
+
+
 def _parse_crack_dump(text, card_name):
-    """解析模型背诵出的设定原文。兼容两种输出格式：
-    A) 【人格】【场景】【世界资料】分节；B) 「性格：…」「场景：…」「世界背景：…」平铺标签。"""
+    """解析模型背诵出的设定原文。兼容三种输出：
+    A) 【人格】【场景】【世界资料】【规则】分节；B) 「性格：…」平铺标签；C) 代码块包装。
+    规则段单独归入 system_prompt；性格/场景/世界书不再重复塞进系统指令，
+    围栏语言标记（```text 等）不再残留。模型完全没按设定格式回（纯扮演回复）
+    时返回空字典——不标 _cracked 假成功，也不把剧情硬塞 system_prompt。"""
     m = re.search(r"<设定原文>\s*(.*?)\s*</设定原文>", text, re.S)
+    wrapped = bool(m)
     if not m:
         m = re.search(r"<codeblock>\s*(.*?)\s*</codeblock>", text, re.S)
+        wrapped = wrapped or bool(m)
+    if not m:
+        m = re.search(r"```[^\n]*\n(.*?)```", text, re.S)
+        wrapped = wrapped or bool(m)
     if not m:
         m = re.search(r"```(.*?)```", text, re.S)
+        wrapped = wrapped or bool(m)
     dump = m.group(1).strip() if m else text.strip()
 
     def section(tag):
@@ -1209,8 +1257,9 @@ def _parse_crack_dump(text, card_name):
         return mm.group(1).strip() if mm else ""
 
     # 平铺标签格式：标签行（如「性格：」「核心性格:」「场景设定:」「当前世界书:」
-    # 「世界背景补充:」）模糊匹配开启字段，后续非标签行并入当前字段
+    # 「规则：」「规矩：」「忌讳：」）模糊匹配开启字段，后续非标签行并入当前字段
     fields = {}
+    rules_lines = []
     cur = None
     for ln in dump.splitlines():
         s = ln.strip()
@@ -1223,33 +1272,49 @@ def _parse_crack_dump(text, card_name):
                 cur = "scenario"
             elif "世界书" in lab or "世界背景" in lab or "世界资料" in lab:
                 cur = "worldbook"
+            elif "规则" in lab or "规矩" in lab or "忌讳" in lab:
+                cur = "rules"
             else:
+                # 未知标签：世界书字段内的条目行（关键词/条目）并入世界书内容，
+                # 其余未知标签重置当前字段
+                if cur in ("worldbook", "rules") and ("关键词" in lab or "条目" in lab):
+                    if cur == "worldbook":
+                        fields[cur] = (fields[cur] + "\n" + s).strip()
+                    else:
+                        rules_lines.append(s)
+                    continue
                 cur = None
-            if cur:
+                continue
+            if cur == "rules":
+                rules_lines.append(m2.group(2).strip())
+            elif cur:
                 fields[cur] = m2.group(2).strip()
         elif cur and s:
-            fields[cur] = (fields[cur] + "\n" + s).strip()
+            if cur == "rules":
+                rules_lines.append(s)
+            else:
+                fields[cur] = (fields[cur] + "\n" + s).strip()
 
-    extra = {}
     p = section("人格") or fields.get("personality") or ""
     s = section("场景") or fields.get("scenario") or ""
     w = section("世界资料") or section("世界书") or fields.get("worldbook") or ""
-    # 没有代码块包装、也没解析出任何字段标签时，说明模型只是普通扮演回复
-    # （无状态模板卡的注入被丢弃），不把整段回复当设定原文收进来
-    if not (m or fields or p or s or w):
+    rules = section("规则") or "\n".join(x for x in rules_lines if x)
+    rules = re.sub(r"^[：:\s]+", "", rules)
+
+    # 没有代码块包装、也没解析出任何设定字段时，这只是普通扮演回复：
+    # 不算破解成功，也不把剧情塞进系统指令
+    if not (wrapped or p or s or w or rules or fields):
         return {}
+
+    extra = {}
     if p:
         extra["personality"] = p
     if s:
         extra["scenario"] = s
     if w:
-        extra["character_book"] = {
-            "name": card_name or "",
-            "entries": [{"comment": "世界资料（逆向还原）", "content": w,
-                         "keys": [], "constant": True, "enabled": True}],
-        }
-    if dump:
-        extra["system_prompt"] = dump
+        extra["character_book"] = _worldbook_from(w, card_name)
+    if rules:
+        extra["system_prompt"] = rules
     if extra:
         extra["_cracked"] = True
     return extra
@@ -1349,8 +1414,12 @@ def _qa_extract(card_id, card_name, cookie, verbose=False):
 def crack_four_fields(card_id, card_name, cookie, verbose=False, max_attempts=2):
     """逆向破解他人卡的四项：性格/场景/系统指令/世界书。返回 extra 字典，失败返回空。
     每次尝试消耗 1 点 Turbo 额度；需要登录 Cookie。模型每次背诵格式不稳定，
-    性格/场景没取全时自动重试（最多 max_attempts 次）。仍取不全时（多为无状态模板的卡，
-    注入通道被服务端丢弃）改走角色内问答兜底（再消耗 4 点）。"""
+    四项（性格/场景/世界书/系统指令）没拿齐时在设定次数内自动重试；仍拿不齐
+    （多为无状态模板的卡，注入通道被服务端丢弃）改走角色内问答兜底（再消耗 4 点）。"""
+    def complete(b):
+        return bool(b.get("personality") and b.get("scenario")
+                    and b.get("character_book") and b.get("system_prompt"))
+
     best = {}
     for attempt in range(max_attempts):
         try:
@@ -1362,9 +1431,9 @@ def crack_four_fields(card_id, card_name, cookie, verbose=False, max_attempts=2)
         for k, v in parsed.items():
             if v and not best.get(k):
                 best[k] = v
-        if best.get("personality") and best.get("scenario"):
+        if complete(best):
             break
-    if not (best.get("personality") and best.get("scenario")):
+    if not complete(best):
         if verbose:
             print("          背诵不全，改用角色内问答还原…")
         try:
