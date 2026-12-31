@@ -185,7 +185,7 @@ class Api:
 
     # ---------------- 导出 ----------------
     def export_card(self, card_id, opener="", overwrite=False, json_only=False, long_reply=True,
-                    raw_candidates=None, crack_text=""):
+                    raw_candidates=None, crack_text="", qa_json=""):
         m = re.search(r"(\d{3,})", str(card_id))
         if not m:
             return {"ok": False, "error": "无效的角色 id：%s" % card_id}
@@ -210,6 +210,34 @@ class Api:
                             extra_fields[k] = v
                     if cracked:
                         extra_labels = [cn for key, cn in core.EXTRA_FIELD_LABELS if extra_fields.get(key)]
+                except Exception:
+                    pass
+            # 角色内问答还原：无状态模板卡的兜底通道，页内逐条问答取回的回答拼成字段
+            if qa_json:
+                try:
+                    qa = json.loads(str(qa_json))
+                    if isinstance(qa, dict):
+                        if qa.get("personality") and not extra_fields.get("personality"):
+                            extra_fields["personality"] = str(qa["personality"])
+                        if qa.get("scenario") and not extra_fields.get("scenario"):
+                            extra_fields["scenario"] = str(qa["scenario"])
+                        if qa.get("world") and not extra_fields.get("character_book"):
+                            extra_fields["character_book"] = {
+                                "name": "",
+                                "entries": [{"comment": "世界资料（角色问答还原）",
+                                             "content": str(qa["world"]),
+                                             "keys": [], "constant": True, "enabled": True}],
+                            }
+                        _qa_labels = (("personality", "性格"), ("scenario", "场景"),
+                                      ("rules", "规矩忌讳"), ("world", "世界背景"))
+                        combined = "\n\n".join("【%s】\n%s" % (cn, qa[k])
+                                               for k, cn in _qa_labels if qa.get(k))
+                        if combined and not extra_fields.get("system_prompt"):
+                            extra_fields["system_prompt"] = combined
+                        if any(extra_fields.get(k) for k in
+                               ("personality", "scenario", "system_prompt", "character_book")):
+                            extra_labels = [cn for key, cn in core.EXTRA_FIELD_LABELS
+                                            if extra_fields.get(key)]
                 except Exception:
                     pass
             outdir = self.cfg["outdir"]
