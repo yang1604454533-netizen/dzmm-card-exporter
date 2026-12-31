@@ -440,36 +440,78 @@ def tags_of(block):
     return [js_unescape(x) for x in re.findall(JS_STR, m.group(1))] if m else []
 
 
-def fetch_card(card_id):
+def fetch_card(card_id, cookie=None):
     page = "%s/character/%d" % (SITE, card_id)
     html = http_get(page, label="角色页面 %d" % card_id).decode("utf-8", "replace")
     i = html.find("characterData:")
-    if i < 0:
-        raise RuntimeError("页面里没有 characterData（卡片可能已删除/需要登录）")
-    block = brace_slice(html, html.index("{", i))
+    if i >= 0:
+        # 旧版页面：RSC 里内嵌整张卡数据
+        block = brace_slice(html, html.index("{", i))
 
-    name = desc = og = None
-    mi = html.rfind("meta:$R[", 0, i)
-    if mi >= 0:
-        mb = brace_slice(html, html.index("{", mi))
-        name, desc, og = field(mb, "name"), field(mb, "description"), field(mb, "ogImage")
+        name = desc = og = None
+        mi = html.rfind("meta:$R[", 0, i)
+        if mi >= 0:
+            mb = brace_slice(html, html.index("{", mi))
+            name, desc, og = field(mb, "name"), field(mb, "description"), field(mb, "ogImage")
 
-    notes = field(block, "creatorNotes")
+        notes = field(block, "creatorNotes")
+        return {
+            "id": card_id,
+            "name": name or field(block, "name") or ("dzmm-%d" % card_id),
+            "description": desc or notes or "",
+            "creator_notes": notes or desc or "",
+            "first_mes": field(block, "firstMes") or "",
+            "personality": field(block, "personality") or "",
+            "scenario": field(block, "scenario") or "",
+            "mes_example": field(block, "mesExample") or field(block, "mes_example") or "",
+            "system_prompt": field(block, "systemPrompt") or field(block, "system_prompt") or "",
+            "creator": field(block, "creatorFullName") or "",
+            "tags": tags_of(block),
+            "creator_id": field(block, "userId"),
+            "cover_render": og,
+            "page": page,
+        }
+
+    # 新版页面：页面不再内嵌 characterData，改用公开 tRPC 接口补字段。
+    # card.getById 匿名可用：名称/作者备注/标签/作者/封面直链；公开面的「角色介绍」
+    # 即作者备注(creatorNotes)。开场白由 export_one 经 card.getQuickChatPreview /
+    # 对话历史补；性格/场景/系统指令/世界书见下方说明。
+    mt = re.search(r"<title>(.*?)</title>", html, flags=re.S)
+    name = (mt.group(1).split(" - ")[0].strip() or None) if mt else None
+    notes = tags = creator = None
+    creator_id = cover = None
+    d = trpc_json("card.getById", {"cardId": int(card_id)}, cookie=cookie or (_COOKIE or None))
+    if isinstance(d, dict):
+        name = d.get("name") or name
+        notes = d.get("creatorNotes") or None
+        tags = d.get("tags") or []
+        creator = d.get("creatorFullName") or ""
+        creator_id = d.get("userId")
+        cover = d.get("cardFilename") or None
+    if not cover:
+        m = re.search(r'"cardFilename"\s*:\s*"(https:[^"]+?)"', html)
+        if m:
+            cover = m.group(1).replace("\\/", "/")
+    if not (name or notes or tags):
+        raise RuntimeError("没取到卡片数据（卡片可能已删除/页面结构再变）")
+    # 性格/场景/系统指令/世界书：2026-12 多轮越权验证（直调过程/浏览器会话/分享预览/
+    # 原图 tEXt/全量前端 JS）确认站点只对卡作者本人下发（card.getById 他人卡 rawdata
+    # 为空、studio.getCharacterCard 他人卡 404），公开面拿不到；作者自己的卡由
+    # fetch_raw_candidates 的 studio.getCharacterCard 补全。保留字段以防后续开放。
     return {
         "id": card_id,
-        "name": name or field(block, "name") or ("dzmm-%d" % card_id),
-        "description": desc or notes or "",
-        "creator_notes": notes or desc or "",
-        "first_mes": field(block, "firstMes") or "",
-        # 站点当前对非作者不公开以下字段（接口返回里没有或为空），保留读取逻辑以防后续开放
-        "personality": field(block, "personality") or "",
-        "scenario": field(block, "scenario") or "",
-        "mes_example": field(block, "mesExample") or field(block, "mes_example") or "",
-        "system_prompt": field(block, "systemPrompt") or field(block, "system_prompt") or "",
-        "creator": field(block, "creatorFullName") or "",
-        "tags": tags_of(block),
-        "creator_id": field(block, "userId"),
-        "cover_render": og,
+        "name": name or ("dzmm-%d" % card_id),
+        "description": notes or "",
+        "creator_notes": notes or "",
+        "first_mes": "",
+        "personality": "",
+        "scenario": "",
+        "mes_example": "",
+        "system_prompt": "",
+        "creator": creator or "",
+        "tags": tags or [],
+        "creator_id": creator_id,
+        "cover_render": cover,
         "page": page,
     }
 
@@ -503,6 +545,9 @@ def add_text_chunk(png, keyword, text):
 
 
 def build_v2(d):
+    dzmm_ext = {"id": d["id"], "url": d["page"]}
+    if isinstance(d.get("dzmm_meta"), dict) and d["dzmm_meta"]:
+        dzmm_ext["meta"] = d["dzmm_meta"]      # 站点状态模板/推荐回复/主题等公开面数据
     data = {
         "name": d["name"], "description": d["description"], "personality": d.get("personality") or "",
         "scenario": d.get("scenario") or "", "first_mes": d.get("first_mes") or "",
@@ -512,7 +557,7 @@ def build_v2(d):
         "alternate_greetings": d.get("alternate_greetings") or [],
         "character_book": d.get("character_book") or None, "tags": d["tags"], "creator": d["creator"],
         "character_version": "1.0",
-        "extensions": {"dzmm": {"id": d["id"], "url": d["page"]}},
+        "extensions": {"dzmm": dzmm_ext},
     }
     card = {"spec": "chara_card_v2", "spec_version": "2.0", "data": data}
     for k in ("name", "description", "personality", "scenario", "first_mes", "mes_example"):
@@ -546,7 +591,7 @@ LONG_REPLY_PHI = """[输出要求 · 必须遵守]
 def get_checkpoints(card_id, creator_id=None):
     """取一张卡的对话分享列表。creatorId 是必填参数，不传就先抓一次卡片拿 userId。"""
     if creator_id is None:
-        creator_id = fetch_card(card_id).get("creator_id")
+        creator_id = fetch_card(card_id, cookie=_COOKIE or None).get("creator_id")
     body = {"json": {"cardId": int(card_id), "creatorId": creator_id}}
     url = "%s/api/trpc/card.getPageSections?input=%s" % (
         SITE, urllib.parse.quote(json.dumps(body, ensure_ascii=False)))
@@ -790,6 +835,7 @@ def ids_from_creator(who):
 #   card.getForChat         登录后对任意公开卡返回公开面数据（简介/作者备注/推荐回复等 22 键）
 #   card.getQuickChatPreview 登录后返回真实开场白（firstMessage / openingMessages）
 #   studio.getCharacterCard 创作者工作台完整卡：作者本人 200，他人卡 404「无法访问」
+#     注意 id 入参必须是数字（字符串会 400「期望 数字，收到 字符串」），本文件已自动转换
 # 也就是说：性格/场景/系统指令/世界书只对卡作者本人下发；他人卡能拿全的是
 # 公开面 + 作者备注 + 开场白 + 推荐回复。自己的卡则能通过 studio 接口拿到完整 v3 数据。
 # 这里逐个尝试并把返回的原始 JSON 收集成候选列表，交给 extract_card_extra_fields 解析。
@@ -811,7 +857,9 @@ def _has_card_content(j):
     for k in ("description", "personality", "scenario", "system_prompt", "systemPrompt",
               "character_book", "lorebooks", "first_mes", "firstMes", "opening",
               "chat_history", "creator_notes", "creatorNotes", "mes_example", "mesExample",
-              "firstMessage", "openingMessages"):
+              "firstMessage", "openingMessages",
+              # DZMM 公开面字段（card.getForChat 返回）：有这些也算拿到卡数据
+              "statusTemplate", "suggestedReplies", "imageInfo", "authorTheme", "authorCss"):
         v = d.get(k)
         if isinstance(v, str) and v.strip():
             return True
@@ -834,8 +882,10 @@ def fetch_raw_candidates(cid, cookie=None, delay=0.4, verbose=False):
     for proc, id_key, raw_keys in RAW_CARD_SOURCES:
         if cookie is None and proc != "card.getById":
             continue                      # 未登录时这些接口注定 401，不发多余请求
+        pcid = int(cid) if id_key == "id" else cid
+        # studio.getCharacterCard 的 id 入参必须是数字：字符串会 400「期望 数字，收到 字符串」
         try:
-            j = trpc_json(proc, {id_key: cid}, cookie=cookie)
+            j = trpc_json(proc, {id_key: pcid}, cookie=cookie)
         except Exception as e:
             if verbose:
                 print("     %s 失败: %s" % (proc, e))
@@ -1066,6 +1116,19 @@ def extract_card_extra_fields(raw_candidates):
             if clean_ag:
                 put("alternate_greetings", clean_ag)
 
+        # DZMM 公开面元数据（状态模板/图片信息/推荐回复/主题/推荐模型等）——
+        # 不是酒馆 v2/v3 标准字段，单独收集后写进 extensions.dzmm.meta
+        meta = {}
+        for k in ("statusTemplate", "imageInfo", "suggestedReplies", "recommendedModel",
+                  "authorTheme", "authorCss", "voiceSettings", "isGamefy", "gamefyId",
+                  "creatorFullName", "creatorAvatarUrl", "isGeneralChat", "generalChatModelId",
+                  "isImageBlur", "blurNsfwImages", "isSensitive"):
+            v = d.get(k)
+            if v not in (None, "", [], {}):
+                meta[k] = v
+        if meta:
+            put("dzmm_meta", meta)
+
     labels = [cn for key, cn in EXTRA_FIELD_LABELS if extra.get(key)]
     return extra, labels
 
@@ -1082,6 +1145,8 @@ def export_one(cid, outdir, opener, write_json, skip_existing=True, json_only=Fa
         d["description"] = extra["description"]
     if extra.get("creator_notes"):
         d["creator_notes"] = extra["creator_notes"]
+    if extra.get("dzmm_meta"):
+        d["dzmm_meta"] = extra["dzmm_meta"]
     if long_reply:
         d["post_history"] = LONG_REPLY_PHI
     if opener:

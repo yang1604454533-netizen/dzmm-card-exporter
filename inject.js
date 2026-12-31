@@ -117,7 +117,7 @@
       '    <label class="chk"><input type="checkbox" id="dzmmkit-ow">覆盖已存在</label></div>',
       '  <div class="row"><label class="chk"><input type="checkbox" id="dzmmkit-autoop" checked>自动抓开场白</label>',
       '    <button class="btn" id="dzmmkit-grab">抓当前页开场白</button></div>',
-      '  <div class="row" style="margin-bottom:6px"><label class="chk" title="导出前尝试读取完整卡设定（性格/场景/系统指令/世界书/开场白）。创作者本人的卡登录后可拿全；他人私有卡若站方不开放会自动回退，不影响正常导出"><input type="checkbox" id="dzmmkit-fullf" checked>尝试抓完整设定</label>',
+      '  <div class="row" style="margin-bottom:6px"><label class="chk" title="导出前尝试读取完整卡设定。实测：性格/场景/系统指令/世界书站方只下发给卡作者本人；他人卡能拿到的是简介/作者备注/开场白/推荐回复/状态模板等全部公开字段，会自动写入导出结果"><input type="checkbox" id="dzmmkit-fullf" checked>尝试抓完整设定</label>',
       '    <span style="font-size:11px;color:#8a93a8">性格/场景/指令/世界书</span></div>',
       '  <div class="row"><label class="chk" title="写进卡的后历史指令，导入酒馆后回复会变长"><input type="checkbox" id="dzmmkit-long" checked>写长回复要求</label>',
       '    <button class="btn" id="dzmmkit-copyphi">复制要求文本</button></div>',
@@ -237,10 +237,12 @@
    * 利用 WebView2 当前会话 Cookie 调只读接口，绝不创建聊天或改动账号数据。
    * 数据来源（按优先级；未登录/401/失败自动跳过，不影响正常导出）：
    * 1. card.getById 的 rawdata —— 匿名可用，但非作者卡实测为空
-   * 2. card.getForChat —— 聊天页取卡接口，登录后对他人公开卡也返回完整卡面数据
-   *    （性格/场景/系统指令/世界书/开场白）
-   * 3. card.getQuickChatPreview —— 快速预览接口，补充来源
-   * 4. studio.getCharacterCard —— 创作者工作台完整卡（他人卡可能 401，试一下无妨）
+   * 2. card.getForChat —— 聊天页取卡接口，登录后对他人公开卡返回 22 键公开面数据
+   *    （简介/作者备注/推荐回复/状态模板/图片信息/主题等；不含性格/场景/系统指令/世界书）
+   * 3. card.getQuickChatPreview —— 快速预览接口，补充真实开场白
+   * 4. studio.getCharacterCard —— 创作者工作台完整卡；id 必须是数字，他人卡 403/404
+   * 实测结论（2026-12）：性格/场景/系统指令/世界书只在卡作者本人会话里下发，
+   * 站点任何接口（tRPC/SSR/分享页）都对他人卡隐藏这几项；导出器已把能拿到的全部写入。
    */
   var rawCandCache = {};
 
@@ -274,7 +276,9 @@
   var CARD_FIELD_KEYS = ['description', 'personality', 'scenario', 'system_prompt', 'systemPrompt',
     'character_book', 'lorebooks', 'first_mes', 'firstMes', 'opening', 'chat_history',
     'creator_notes', 'creatorNotes', 'mes_example', 'mesExample',
-    'firstMessage', 'openingMessages'];
+    'firstMessage', 'openingMessages',
+    // DZMM 公开面字段（card.getForChat 返回）：有这些也算拿到卡数据
+    'statusTemplate', 'suggestedReplies', 'imageInfo', 'authorTheme', 'authorCss'];
 
   function cardBody(j) {
     return (j && typeof j === 'object' && j.data && typeof j.data === 'object') ? j.data : j;
